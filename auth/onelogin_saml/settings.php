@@ -5,11 +5,11 @@
  * 
  * @originalauthor OneLogin, Inc
  * @author Harrison Horowitz, Sixto Martin
- * @version 2.8.0
+ * @version 3.0.0
  * @license http://www.gnu.org/copyleft/gpl.html GNU Public License
  * @package auth_onelogin_saml
- * @requires XMLSecLibs v3.0.4
- * @requires php-saml v3.3.1
+ * @requires XMLSecLibs v4.0.2
+ * @requires php-saml v4.6.0
  * @copyright 2011-2019 OneLogin.com
  * 
  * @description 
@@ -34,6 +34,8 @@
 defined('MOODLE_INTERNAL') || die;
 
 if ($ADMIN->fulltree) {
+    require_once(__DIR__.'/functions.php');
+
     /* Description */
     $settings->add(
         new admin_setting_heading(
@@ -42,6 +44,17 @@ if ($ADMIN->fulltree) {
             new lang_string('auth_onelogin_samldescription', 'auth_onelogin_saml', $CFG->wwwroot)
         )
     );
+
+    $strictmode = get_config('auth_onelogin_saml', 'saml_strict_mode');
+    if ($strictmode !== false && !$strictmode) { // false: the setting was never saved.
+        $settings->add(
+            new admin_setting_heading(
+                'auth_onelogin_saml/strictwarning',
+                '',
+                html_writer::div(get_string('strictwarning', 'auth_onelogin_saml'), 'alert alert-warning')
+            )
+        );
+    }
 
     /* IDP */
     $settings->add(
@@ -56,7 +69,7 @@ if ($ADMIN->fulltree) {
     $title = get_string('auth_onelogin_saml_idp_sso_issuer_url', 'auth_onelogin_saml');
     $description = get_string('auth_onelogin_saml_idp_sso_issuer_url_description', 'auth_onelogin_saml');
     $default = '';
-    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_URL);
+    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_RAW_TRIMMED);
     $settings->add($setting);
 
     $name = 'auth_onelogin_saml/idp_sso_target_url';
@@ -117,12 +130,29 @@ if ($ADMIN->fulltree) {
     $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
     $settings->add($setting);
 
+    $name = 'auth_onelogin_saml/saml_allow_idp_initiated';
+    $title = get_string('allowidpinitiated', 'auth_onelogin_saml');
+    $description = get_string('allowidpinitiated_description', 'auth_onelogin_saml');
+    $default = true;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
+    $settings->add($setting);
+
     $name = 'auth_onelogin_saml/saml_account_matcher';
     $title = get_string('auth_onelogin_saml_account_matcher', 'auth_onelogin_saml');
     $description = get_string('auth_onelogin_saml_account_matcher_description', 'auth_onelogin_saml');
     $default = 'username';
     $choices = array('username' => 'Username', 'email' => 'Email');
     $setting = new admin_setting_configselect($name, $title, $description, $default, $choices);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_allow_other_auth';
+    $title = get_string('allowotherauth', 'auth_onelogin_saml');
+    $description = get_string('allowotherauth_description', 'auth_onelogin_saml');
+    if (!empty($CFG->registerauth) && get_config('auth_onelogin_saml', 'saml_allow_other_auth')) {
+        $description .= get_string('allowotherauth_selfregistration', 'auth_onelogin_saml');
+    }
+    $default = true;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
     $settings->add($setting);
 
     /* Attribute Mapping */
@@ -148,7 +178,7 @@ if ($ADMIN->fulltree) {
     $title = get_string('auth_onelogin_saml_role_map', 'auth_onelogin_saml');
     $description = '';
     $default = '';
-    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_ALPHANUMEXT);
+    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_RAW_TRIMMED);
     $settings->add($setting);
 
     /* Role Mapping */
@@ -164,21 +194,28 @@ if ($ADMIN->fulltree) {
     $title = get_string('auth_onelogin_saml_role_siteadmin_map', 'auth_onelogin_saml');
     $description = '';
     $default = '';
-    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_ALPHANUMEXT);
+    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_RAW_TRIMMED);
     $settings->add($setting);
 
     $name = 'auth_onelogin_saml/saml_role_coursecreator_map';
     $title = get_string('auth_onelogin_saml_role_coursecreator_map', 'auth_onelogin_saml');
     $description = '';
     $default = '';
-    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_ALPHANUMEXT);
+    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_RAW_TRIMMED);
     $settings->add($setting);
 
     $name = 'auth_onelogin_saml/saml_role_manager_map';
     $title = get_string('auth_onelogin_saml_role_manager_map', 'auth_onelogin_saml');
     $description = '';
     $default = '';
-    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_ALPHANUMEXT);
+    $setting = new admin_setting_configtext($name, $title, $description, $default, PARAM_RAW_TRIMMED);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_remove_roles';
+    $title = get_string('removeroles', 'auth_onelogin_saml');
+    $description = get_string('removeroles_description', 'auth_onelogin_saml');
+    $default = false;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
     $settings->add($setting);
 
     /* Advanced Settings */
@@ -200,7 +237,7 @@ if ($ADMIN->fulltree) {
     $name = 'auth_onelogin_saml/saml_strict_mode';
     $title = get_string('auth_onelogin_saml_strict_mode', 'auth_onelogin_saml');
     $description = get_string('auth_onelogin_saml_strict_mode_description', 'auth_onelogin_saml');
-    $default = false;
+    $default = true;
     $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
     $settings->add($setting);
 
@@ -278,6 +315,41 @@ if ($ADMIN->fulltree) {
     $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
     $settings->add($setting);
 
+    $name = 'auth_onelogin_saml/saml_allow_rsa15';
+    $title = get_string('allowrsa15', 'auth_onelogin_saml');
+    $description = get_string('allowrsa15_description', 'auth_onelogin_saml');
+    $default = false;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_allow_cbc';
+    $title = get_string('allowcbc', 'auth_onelogin_saml');
+    $description = get_string('allowcbc_description', 'auth_onelogin_saml');
+    $default = true;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_encryption_algorithm';
+    $title = get_string('encryptionalgorithm', 'auth_onelogin_saml');
+    $description = get_string('encryptionalgorithm_description', 'auth_onelogin_saml');
+    $algorithms = auth_onelogin_saml_encryption_algorithms();
+    $setting = new admin_setting_configselect($name, $title, $description, key($algorithms), $algorithms);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_require_destination';
+    $title = get_string('requiredestination', 'auth_onelogin_saml');
+    $description = get_string('requiredestination_description', 'auth_onelogin_saml');
+    $default = false;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
+    $settings->add($setting);
+
+    $name = 'auth_onelogin_saml/saml_allow_repeat_attribute_name';
+    $title = get_string('allowrepeatattributename', 'auth_onelogin_saml');
+    $description = get_string('allowrepeatattributename_description', 'auth_onelogin_saml');
+    $default = false;
+    $setting = new admin_setting_configcheckbox($name, $title, $description, $default, true, false);
+    $settings->add($setting);
+
     $name = 'auth_onelogin_saml/sp_x509cert';
     $title = get_string('auth_onelogin_saml_sp_x509cert', 'auth_onelogin_saml');
     $description = get_string('auth_onelogin_saml_sp_x509cert_description', 'auth_onelogin_saml');
@@ -289,7 +361,7 @@ if ($ADMIN->fulltree) {
     $title = get_string('auth_onelogin_saml_sp_privatekey', 'auth_onelogin_saml');
     $description = get_string('auth_onelogin_saml_sp_privatekey_description', 'auth_onelogin_saml');
     $default = '';
-    $setting = new admin_setting_configtextarea($name, $title, $description, $default, PARAM_RAW);
+    $setting = new \auth_onelogin_saml\admin\setting_privatekey($name, $title, $description, $default, PARAM_RAW);
     $settings->add($setting);
 
     $name = 'auth_onelogin_saml/saml_logout_redirect_url';

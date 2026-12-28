@@ -1,22 +1,20 @@
 <?php
+
 /**
  * This file is part of php-saml.
- *
- * (c) OneLogin Inc
  *
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
  *
  * @package OneLogin
- * @author  OneLogin Inc <saml-info@onelogin.com>
- * @license MIT https://github.com/onelogin/php-saml/blob/master/LICENSE
- * @link    https://github.com/onelogin/php-saml
+ * @author  Sixto Martin <sixto.martin.garcia@gmail.com>
+ * @license MIT https://github.com/SAML-Toolkits/php-saml/blob/master/LICENSE
+ * @link    https://github.com/SAML-Toolkits/php-saml
  */
 
 namespace OneLogin\Saml2;
 
 use RobRichards\XMLSecLibs\XMLSecurityKey;
-
 use DOMDocument;
 use Exception;
 
@@ -96,7 +94,7 @@ class LogoutRequest
 
             if (!empty($nameId)) {
                 if (empty($nameIdFormat)
-                    && $spData['NameIDFormat'] != Constants::NAMEID_UNSPECIFIED) {
+                    && $spData['NameIDFormat'] !== Constants::NAMEID_UNSPECIFIED) {
                     $nameIdFormat = $spData['NameIDFormat'];
                 }
             } else {
@@ -104,16 +102,16 @@ class LogoutRequest
                 $nameIdFormat = Constants::NAMEID_ENTITY;
             }
 
-            /* From saml-core-2.0-os 8.3.6, when the entity Format is used: 
+            /* From saml-core-2.0-os 8.3.6, when the entity Format is used:
                "The NameQualifier, SPNameQualifier, and SPProvidedID attributes MUST be omitted.
             */
-            if (!empty($nameIdFormat) && $nameIdFormat == Constants::NAMEID_ENTITY) {
+            if (!empty($nameIdFormat) && $nameIdFormat === Constants::NAMEID_ENTITY) {
                 $nameIdNameQualifier = null;
                 $nameIdSPNameQualifier = null;
             }
 
             // NameID Format UNSPECIFIED omitted
-            if (!empty($nameIdFormat) && $nameIdFormat == Constants::NAMEID_UNSPECIFIED) {
+            if (!empty($nameIdFormat) && $nameIdFormat === Constants::NAMEID_UNSPECIFIED) {
                 $nameIdFormat = null;
             }
 
@@ -122,12 +120,14 @@ class LogoutRequest
                 $nameIdSPNameQualifier,
                 $nameIdFormat,
                 $cert,
-                $nameIdNameQualifier
+                $nameIdNameQualifier,
+                $security['encryption_algorithm']
             );
 
-            $sessionIndexStr = isset($sessionIndex) ? "<samlp:SessionIndex>{$sessionIndex}</samlp:SessionIndex>" : "";
+            $sessionIndexStr = isset($sessionIndex) ? "<samlp:SessionIndex>".htmlspecialchars($sessionIndex, ENT_QUOTES)."</samlp:SessionIndex>" : "";
 
             $spEntityId = htmlspecialchars($spData['entityId'], ENT_QUOTES);
+            $destination = htmlspecialchars($this->_settings->getIdPSLOUrl(), ENT_QUOTES);
             $logoutRequest = <<<LOGOUTREQUEST
 <samlp:LogoutRequest
     xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
@@ -135,7 +135,7 @@ class LogoutRequest
     ID="{$id}"
     Version="2.0"
     IssueInstant="{$issueInstant}"
-    Destination="{$idpData['singleLogoutService']['url']}">
+    Destination="{$destination}">
     <saml:Issuer>{$spEntityId}</saml:Issuer>
     {$nameIdObj}
     {$sessionIndexStr}
@@ -156,7 +156,7 @@ LOGOUTREQUEST;
     }
 
     /**
-     * Returns the Logout Request defated, base64encoded, unsigned
+     * Returns the Logout Request deflated, base64encoded, unsigned
      *
      * @param bool|null $deflate Whether or not we should 'gzdeflate' the request body before we return it.
      *
@@ -219,7 +219,7 @@ LOGOUTREQUEST;
      * @throws Exception
      * @throws ValidationError
      */
-    public static function getNameIdData($request, $key = null)
+    public static function getNameIdData($request, $key = null, $allowRSA15KeyTransport = false, $allowCBCEncryption = true)
     {
         if ($request instanceof DOMDocument) {
             $dom = $request;
@@ -241,10 +241,10 @@ LOGOUTREQUEST;
                 );
             }
 
-            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_1_5, array('type'=>'private'));
+            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_1_5, array('type' => 'private'));
             $seckey->loadKey($key);
 
-            $nameId = Utils::decryptElement($encryptedData, $seckey);
+            $nameId = Utils::decryptElement($encryptedData, $seckey, allowRSA15KeyTransport: $allowRSA15KeyTransport, allowCBCEncryption: $allowCBCEncryption);
 
         } else {
             $entries = Utils::query($dom, '/samlp:LogoutRequest/saml:NameID');
@@ -278,14 +278,14 @@ LOGOUTREQUEST;
      * @param string|null        $key     The SP key
      *
      * @return string Name ID Value
-     * 
+     *
      * @throws Error
      * @throws Exception
      * @throws ValidationError
      */
-    public static function getNameId($request, $key = null)
+    public static function getNameId($request, $key = null, $allowRSA15KeyTransport = false, $allowCBCEncryption = true)
     {
-        $nameId = self::getNameIdData($request, $key);
+        $nameId = self::getNameIdData($request, $key, $allowRSA15KeyTransport, $allowCBCEncryption);
         return $nameId['Value'];
     }
 
@@ -295,7 +295,7 @@ LOGOUTREQUEST;
      * @param string|DOMDocument $request Logout Request Message
      *
      * @return string|null $issuer The Issuer
-     * 
+     *
      * @throws Exception
      */
     public static function getIssuer($request)
@@ -324,7 +324,7 @@ LOGOUTREQUEST;
      * @param string|DOMDocument $request Logout Request Message
      *
      * @return array The SessionIndex value
-     * 
+     *
      * @throws Exception
      */
     public static function getSessionIndexes($request)
@@ -345,12 +345,12 @@ LOGOUTREQUEST;
     }
 
     /**
-     * Checks if the Logout Request recieved is valid.
+     * Checks if the Logout Request received is valid.
      *
      * @param bool $retrieveParametersFromServer True if we want to use parameters from $_SERVER to validate the signature
      *
      * @return bool If the Logout Request is or not valid
-     * 
+     *
      * @throws Exception
      * @throws ValidationError
      */
@@ -368,7 +368,7 @@ LOGOUTREQUEST;
                 $security = $this->_settings->getSecurityData();
 
                 if ($security['wantXMLValidation']) {
-                    $res = Utils::validateXML($dom, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive());
+                    $res = Utils::validateXML($dom, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive(), $this->_settings->getSchemasPath());
                     if (!$res instanceof DOMDocument) {
                         throw new ValidationError(
                             "Invalid SAML Logout Request. Not match the saml-schema-protocol-2.0.xsd",
@@ -391,21 +391,11 @@ LOGOUTREQUEST;
                 }
 
                 // Check destination
-                if ($dom->documentElement->hasAttribute('Destination')) {
-                    $destination = $dom->documentElement->getAttribute('Destination');
-                    if (!empty($destination) && strpos($destination, $currentURL) === false) {
-                        throw new ValidationError(
-                            "The LogoutRequest was received at $currentURL instead of $destination",
-                            ValidationError::WRONG_DESTINATION
-                        );
-                    }
-                }
-
-                $nameId = static::getNameId($dom, $this->_settings->getSPkey());
+                Utils::checkDestination($dom, $security, $currentURL, 'LogoutRequest');
 
                 // Check issuer
                 $issuer = static::getIssuer($dom);
-                if (!empty($issuer) && $issuer != $idPEntityId) {
+                if (!empty($issuer) && $issuer !== $idPEntityId) {
                     throw new ValidationError(
                         "Invalid issuer in the Logout Request",
                         ValidationError::WRONG_ISSUER
@@ -429,6 +419,16 @@ LOGOUTREQUEST;
                     );
                 }
             }
+
+            // An EncryptedID is only decrypted once the signature has been verified,
+            // so tampered ciphertexts do not reach the decryption code
+            $security = $this->_settings->getSecurityData();
+            static::getNameId(
+                $dom,
+                $this->_settings->getSPkey(),
+                $security['allowRSA15KeyTransport'],
+                $security['allowCBCEncryption']
+            );
 
             return true;
         } catch (Exception $e) {

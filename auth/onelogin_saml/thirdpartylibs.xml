@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<libraries>
+    <library>
+        <location>lib</location>
+        <name>php-saml</name>
+        <description>SAML toolkit for PHP (the content of src/Saml2 is in lib/Saml2)</description>
+        <version>4.6.0</version>
+        <license>MIT</license>
+        <repository>https://github.com/SAML-Toolkits/php-saml</repository>
+    </library>
+    <library>
+        <location>xmlseclibs</location>
+        <name>xmlseclibs</name>
+        <description>XML signature and encryption, required by php-saml</description>
+        <version>4.0.2</version>
+        <license>BSD-3-Clause</license>
+        <repository>https://github.com/robrichards/xmlseclibs</repository>
+    </library>
+    <library>
+        <location>phpseclib</location>
+        <name>phpseclib</name>
+        <description>Cryptography library, required by xmlseclibs</description>
+        <version>3.0.60</version>
+        <license>MIT</license>
+        <repository>https://github.com/phpseclib/phpseclib</repository>
+    </library>
+    <library>
+        <location>constant_time_encoding</location>
+        <name>constant_time_encoding</name>
+        <description>Constant time encoders, required by phpseclib</description>
+        <version>3.1.5</version>
+        <license>MIT</license>
+        <repository>https://github.com/paragonie/constant_time_encoding</repository>
+    </library>
+</libraries>

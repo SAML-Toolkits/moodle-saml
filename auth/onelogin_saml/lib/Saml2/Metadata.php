@@ -2,15 +2,13 @@
 /**
  * This file is part of php-saml.
  *
- * (c) OneLogin Inc
- *
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
  *
  * @package OneLogin
- * @author  OneLogin Inc <saml-info@onelogin.com>
- * @license MIT https://github.com/onelogin/php-saml/blob/master/LICENSE
- * @link    https://github.com/onelogin/php-saml
+ * @author  Sixto Martin <sixto.martin.garcia@gmail.com>
+ * @license MIT https://github.com/SAML-Toolkits/php-saml/blob/master/LICENSE
+ * @link    https://github.com/SAML-Toolkits/php-saml
  */
 
 namespace OneLogin\Saml2;
@@ -22,7 +20,7 @@ use DOMDocument;
 use Exception;
 
 /**
- * Metadata lib of OneLogin PHP Toolkit
+ * Metadata lib of SAML PHP Toolkit
  */
 class Metadata
 {
@@ -40,10 +38,11 @@ class Metadata
      * @param array         $contacts      Contacts info
      * @param array         $organization  Organization ingo
      * @param array         $attributes
+     * @param bool          $ignoreValidUntil exclude the validUntil tag from metadata
      *
      * @return string SAML Metadata XML
      */
-    public static function builder($sp, $authnsign = false, $wsign = false, $validUntil = null, $cacheDuration = null, $contacts = array(), $organization = array(), $attributes = array())
+    public static function builder($sp, $authnsign = false, $wsign = false, $validUntil = null, $cacheDuration = null, $contacts = array(), $organization = array(), $attributes = array(), $ignoreValidUntil = false)
     {
 
         if (!isset($validUntil)) {
@@ -59,8 +58,9 @@ class Metadata
 
         if (isset($sp['singleLogoutService'])) {
             $slsUrl = htmlspecialchars($sp['singleLogoutService']['url'], ENT_QUOTES);
+            $slsBinding = htmlspecialchars($sp['singleLogoutService']['binding'], ENT_QUOTES);
             $sls = <<<SLS_TEMPLATE
-        <md:SingleLogoutService Binding="{$sp['singleLogoutService']['binding']}"
+        <md:SingleLogoutService Binding="{$slsBinding}"
                                 Location="{$slsUrl}" />
 
 SLS_TEMPLATE;
@@ -85,14 +85,18 @@ SLS_TEMPLATE;
             $organizationInfoDisplaynames = array();
             $organizationInfoUrls = array();
             foreach ($organization as $lang => $info) {
+                $lang = htmlspecialchars($lang, ENT_QUOTES);
+                $orgName = htmlspecialchars($info['name'], ENT_QUOTES);
+                $orgDisplayname = htmlspecialchars($info['displayname'], ENT_QUOTES);
+                $orgUrl = htmlspecialchars($info['url'], ENT_QUOTES);
                 $organizationInfoNames[] = <<<ORGANIZATION_NAME
-       <md:OrganizationName xml:lang="{$lang}">{$info['name']}</md:OrganizationName>
+       <md:OrganizationName xml:lang="{$lang}">{$orgName}</md:OrganizationName>
 ORGANIZATION_NAME;
                 $organizationInfoDisplaynames[] = <<<ORGANIZATION_DISPLAY
-       <md:OrganizationDisplayName xml:lang="{$lang}">{$info['displayname']}</md:OrganizationDisplayName>
+       <md:OrganizationDisplayName xml:lang="{$lang}">{$orgDisplayname}</md:OrganizationDisplayName>
 ORGANIZATION_DISPLAY;
                 $organizationInfoUrls[] = <<<ORGANIZATION_URL
-       <md:OrganizationURL xml:lang="{$lang}">{$info['url']}</md:OrganizationURL>
+       <md:OrganizationURL xml:lang="{$lang}">{$orgUrl}</md:OrganizationURL>
 ORGANIZATION_URL;
             }
             $orgData = implode("\n", $organizationInfoNames)."\n".implode("\n", $organizationInfoDisplaynames)."\n".implode("\n", $organizationInfoUrls);
@@ -108,10 +112,13 @@ ORGANIZATIONSTR;
         if (!empty($contacts)) {
             $contactsInfo = array();
             foreach ($contacts as $type => $info) {
+                $type = htmlspecialchars($type, ENT_QUOTES);
+                $givenName = htmlspecialchars($info['givenName'], ENT_QUOTES);
+                $emailAddress = htmlspecialchars($info['emailAddress'], ENT_QUOTES);
                 $contactsInfo[] = <<<CONTACT
     <md:ContactPerson contactType="{$type}">
-        <md:GivenName>{$info['givenName']}</md:GivenName>
-        <md:EmailAddress>{$info['emailAddress']}</md:EmailAddress>
+        <md:GivenName>{$givenName}</md:GivenName>
+        <md:EmailAddress>{$emailAddress}</md:EmailAddress>
     </md:ContactPerson>
 CONTACT;
             }
@@ -124,7 +131,7 @@ CONTACT;
             if (isset($sp['attributeConsumingService']['serviceDescription'])) {
                 $attrCsDesc = sprintf(
                     '            <md:ServiceDescription xml:lang="en">%s</md:ServiceDescription>' . PHP_EOL,
-                    $sp['attributeConsumingService']['serviceDescription']
+                    htmlspecialchars($sp['attributeConsumingService']['serviceDescription'], ENT_QUOTES)
                 );
             }
             if (!isset($sp['attributeConsumingService']['serviceName'])) {
@@ -132,12 +139,12 @@ CONTACT;
             }
             $requestedAttributeData = array();
             foreach ($sp['attributeConsumingService']['requestedAttributes'] as $attribute) {
-                $requestedAttributeStr = sprintf('            <md:RequestedAttribute Name="%s"', $attribute['name']);
+                $requestedAttributeStr = sprintf('            <md:RequestedAttribute Name="%s"', htmlspecialchars($attribute['name'], ENT_QUOTES));
                 if (isset($attribute['nameFormat'])) {
-                    $requestedAttributeStr .= sprintf(' NameFormat="%s"', $attribute['nameFormat']);
+                    $requestedAttributeStr .= sprintf(' NameFormat="%s"', htmlspecialchars($attribute['nameFormat'], ENT_QUOTES));
                 }
                 if (isset($attribute['friendlyName'])) {
-                    $requestedAttributeStr .= sprintf(' FriendlyName="%s"', $attribute['friendlyName']);
+                    $requestedAttributeStr .= sprintf(' FriendlyName="%s"', htmlspecialchars($attribute['friendlyName'], ENT_QUOTES));
                 }
                 if (isset($attribute['isRequired'])) {
                     $requestedAttributeStr .= sprintf(' isRequired="%s"', $attribute['isRequired'] === true ? 'true' : 'false');
@@ -150,6 +157,7 @@ CONTACT;
                         $attribute['attributeValue'] = array($attribute['attributeValue']);
                     }
                     foreach ($attribute['attributeValue'] as $attrValue) {
+                        $attrValue = htmlspecialchars($attrValue, ENT_QUOTES);
                         $reqAttrAuxStr .=<<<ATTRIBUTEVALUE
 
                 <saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">{$attrValue}</saml:AttributeValue>
@@ -162,28 +170,41 @@ ATTRIBUTEVALUE;
             }
 
             $requestedAttributeStr = implode(PHP_EOL, $requestedAttributeData);
+            $serviceName = htmlspecialchars($sp['attributeConsumingService']['serviceName'], ENT_QUOTES);
             $strAttributeConsumingService = <<<METADATA_TEMPLATE
-<md:AttributeConsumingService index="1">
-            <md:ServiceName xml:lang="en">{$sp['attributeConsumingService']['serviceName']}</md:ServiceName>
+
+        <md:AttributeConsumingService index="1">
+            <md:ServiceName xml:lang="en">{$serviceName}</md:ServiceName>
 {$attrCsDesc}{$requestedAttributeStr}
         </md:AttributeConsumingService>
 METADATA_TEMPLATE;
         }
 
+        if ($ignoreValidUntil) {
+            $timeStr = <<<TIME_TEMPLATE
+cacheDuration="PT{$cacheDuration}S"
+TIME_TEMPLATE;
+        } else {
+            $timeStr = <<<TIME_TEMPLATE
+validUntil="{$validUntilTime}"
+                     cacheDuration="PT{$cacheDuration}S"
+TIME_TEMPLATE;
+        }
+
         $spEntityId = htmlspecialchars($sp['entityId'], ENT_QUOTES);
         $acsUrl = htmlspecialchars($sp['assertionConsumerService']['url'], ENT_QUOTES);
+        $acsBinding = htmlspecialchars($sp['assertionConsumerService']['binding'], ENT_QUOTES);
+        $nameIdFormat = htmlspecialchars($sp['NameIDFormat'], ENT_QUOTES);
         $metadata = <<<METADATA_TEMPLATE
 <?xml version="1.0"?>
 <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"
-                     validUntil="{$validUntilTime}"
-                     cacheDuration="PT{$cacheDuration}S"
+                     {$timeStr}
                      entityID="{$spEntityId}">
     <md:SPSSODescriptor AuthnRequestsSigned="{$strAuthnsign}" WantAssertionsSigned="{$strWsign}" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-{$sls}        <md:NameIDFormat>{$sp['NameIDFormat']}</md:NameIDFormat>
-        <md:AssertionConsumerService Binding="{$sp['assertionConsumerService']['binding']}"
+{$sls}        <md:NameIDFormat>{$nameIdFormat}</md:NameIDFormat>
+        <md:AssertionConsumerService Binding="{$acsBinding}"
                                      Location="{$acsUrl}"
-                                     index="1" />
-        {$strAttributeConsumingService}
+                                     index="1" />{$strAttributeConsumingService}
     </md:SPSSODescriptor>{$strOrganization}{$strContacts}
 </md:EntityDescriptor>
 METADATA_TEMPLATE;

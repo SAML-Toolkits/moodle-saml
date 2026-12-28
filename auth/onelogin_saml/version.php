@@ -5,11 +5,11 @@
  * 
  * @originalauthor OneLogin, Inc
  * @author Harrison Horowitz, Sixto Martin
- * @version 2.8.0
+ * @version 3.0.0
  * @license http://www.gnu.org/copyleft/gpl.html GNU Public License
  * @package auth_onelogin_saml
- * @requires XMLSecLibs v3.0.4
- * @requires php-saml v3.3.1
+ * @requires XMLSecLibs v4.0.2
+ * @requires php-saml v4.6.0
  * @copyright 2011-2019 OneLogin.com
  * 
  * @description 
@@ -32,7 +32,8 @@
  */
 
 $plugin->component = 'auth_onelogin_saml';
-$plugin->version   = 2019110601;  // The current module version (Date: YYYYMMDDXX)
-$plugin->requires  = 2017110800;
-$plugin->cron      = 0;           // Period for cron to check this module (secs)
+$plugin->version   = 2026122802;  // The current module version (Date: YYYYMMDDXX)
+$plugin->requires  = 2024100700;  // Moodle 4.5.0
+$plugin->supported = [405, 503];  // From Moodle 4.5 to 5.3
+$plugin->release   = '3.0.0';
 $plugin->maturity  = MATURITY_STABLE;

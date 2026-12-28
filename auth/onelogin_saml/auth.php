@@ -6,11 +6,11 @@
  * 
  * @originalauthor OneLogin, Inc
  * @author Harrison Horowitz, Sixto Martin
- * @version 2.8.0
+ * @version 3.0.0
  * @license http://www.gnu.org/copyleft/gpl.html GNU Public License
  * @package auth_onelogin_saml
- * @requires XMLSecLibs v3.0.4
- * @requires php-saml v3.3.1
+ * @requires XMLSecLibs v4.0.2
+ * @requires php-saml v4.6.0
  * @copyright 2011-2019 OneLogin.com
  * 
  * @description 
@@ -32,110 +32,102 @@
  * 
  */
 
-require_once '_toolkit_loader.php';
+defined('MOODLE_INTERNAL') || die();
 
+require_once($CFG->libdir.'/authlib.php');
+require_once(__DIR__.'/_toolkit_loader.php');
+
+use OneLogin\Saml2\Auth;
 use OneLogin\Saml2\Settings;
-
-global $CFG;
-
-if (strstr(strtolower(PHP_OS), 'win') && strstr(strtolower(PHP_OS), 'darwin') === false) {
-    require_once($CFG->libdir.'\authlib.php');
-} else {
-    require_once($CFG->libdir.'/authlib.php');
-}
-
-/*
-
-if (!defined('MOODLE_INTERNAL')) {
-    die('Direct access to this script is forbidden.');    ///  It must be included from a Moodle page
-}
-
-*/
 
 /**
  * OneLogin SAML for Moodle - base definition
 **/
 class auth_plugin_onelogin_saml extends auth_plugin_base {
 
+    /** @var array|null Attributes of the validated assertion, only during the request that processes it */
+    private static $samlattributes = null;
+
+    /** @var string|null NameID of the validated assertion */
+    private static $samlnameid = null;
+
     /**
     * Constructor.
     */
     public function __construct() {
         $this->authtype = 'onelogin_saml';
-        $this->roleauth = 'auth_onelogin_saml';
         $config = get_config('auth_onelogin_saml');
         $legacyconfig = get_config('auth/onelogin_saml');
         $this->config = (object)array_merge((array)$legacyconfig, (array)$config);
     }
 
     /**
-    * Old syntax of class constructor. Deprecated in PHP7.
+    * The users of this plugin have no password in Moodle: index.php processes the logins of the IdP.
     *
-    * @deprecated since Moodle 3.1
-    */
-    public function auth_plugin_onelogin_saml() {
-        debugging('Use of class name as constructor is deprecated', DEBUG_DEVELOPER);
-        self::__construct();
-    }
-
-    /**
-    * Returns true if the username and password work and false if they are
-    * wrong or don't exist.
-    *
-    * @param string $username The username (with system magic quotes)
-    * @param string $password The password (with system magic quotes)
+    * @param string $username The username
+    * @param string $password The password
     * @return bool Authentication success or failure.
     */
     public function user_login($username, $password) {
-        global $SESSION;
-        // if true, user_login was initiated by onelogin_saml/index.php
-        if (isset($SESSION->onelogin_saml_login_attributes)) {
-            return true;
-        }
         return false;
+    }
+
+    /**
+    * Sets the data of the assertion that is being processed.
+    *
+    * @param array  $attributes
+    * @param string $nameid
+    */
+    public function set_saml_data(array $attributes, $nameid) {
+        self::$samlattributes = $attributes;
+        self::$samlnameid = $nameid;
     }
 
     /**
     * Returns the user information for 'external' users. In this case the
     * attributes provided by Identity Provider
     *
-    * @return array $result Associative array of user data
+    * @return array|bool Associative array of user data, false if there is no data to identify the user
     */
     public function get_userinfo($username = null) {
-        global $SESSION;
-
-        $saml_attributes = $SESSION->onelogin_saml_login_attributes;
-        $nameID = $SESSION->onelogin_saml_nameID;
-        $mapping = $this->get_attributes();
+        if (self::$samlattributes === null) {
+            return false;
+        }
 
         $user = array();
-        if (empty($saml_attributes)) {
-            $user['username'] = $nameID;
+        if (empty(self::$samlattributes)) {
+            $user['username'] = self::$samlnameid;
             $user['email'] = $user['username'];
         } else {
-            foreach ($mapping as $key => $val) {
-                if (!empty($val) && isset($saml_attributes[$val]) && !empty($saml_attributes[$val][0])) {
-                    $user[$key] = $saml_attributes[$val][0];
+            foreach ($this->get_attributes() as $key => $names) {
+                // Several names can be set, separated by commas: the first one with a value is used.
+                foreach (is_array($names) ? $names : explode(',', $names) as $name) {
+                    $value = self::$samlattributes[trim($name)][0] ?? '';
+                    if (!empty($value)) {
+                        $user[$key] = $value;
+                        break;
+                    }
                 }
             }
         }
 
-        $saml_account_matcher = $this->config->saml_account_matcher;
-        if (empty($saml_account_matcher)) {
-            $saml_account_matcher = 'username';
+        // Clean the fields as Moodle does. The username is used as it was received.
+        foreach ($user as $key => $value) {
+            if (strpos($key, 'profile_field_') === 0) {
+                $user[$key] = clean_param($value, PARAM_TEXT);
+            } else if ($key != 'username') {
+                $user[$key] = core_user::clean_field($value, $key);
+            }
         }
 
-        if (($saml_account_matcher == 'username' && empty($user['username']) ||
-           ($saml_account_matcher == 'email' && empty($user['email'])))) {
+        if (isset($user['email']) && !validate_email($user['email'])) {
+            unset($user['email']);
+        }
+
+        $matcher = empty($this->config->saml_account_matcher) ? 'username' : $this->config->saml_account_matcher;
+        if (empty($user[$matcher])) {
             return false;
         }
-        /*
-        
-    	print_r($saml_attributes);
-    	echo '<br><br>';
-    	print_r($user);exit();
-
-        */
         return $user;
     }
 
@@ -162,7 +154,7 @@ class auth_plugin_onelogin_saml extends auth_plugin_base {
             }
         }
 
-        $moodleattributes['username'] = trim($this->config->field_map_username);
+        $moodleattributes['username'] = trim($this->config->field_map_username ?? '');
         return $moodleattributes;
     }
 
@@ -170,63 +162,77 @@ class auth_plugin_onelogin_saml extends auth_plugin_base {
      * Get and map roles from the saml assertion
      */
     public function obtain_roles() {
-        global $SESSION;
+        $name = trim($this->config->field_map_role ?? '');
+        $samlroles = $name === '' ? array() : (self::$samlattributes[$name] ?? array());
 
         $roles = array();
-
-        $saml_attributes = $SESSION->onelogin_saml_login_attributes;
-        $roleMapping = $this->config->field_map_role;
-        if (!empty($roleMapping) && isset($saml_attributes[$roleMapping]) && !empty($saml_attributes[$roleMapping])) {
-            $siteadminMapping = explode(',', $this->config->saml_role_siteadmin_map);
-            $coursecreatorMapping = explode(',', $this->config->saml_role_coursecreator_map);
-            $managerMapping = explode(',', $this->config->saml_role_manager_map);
-
-            $samlRoles = $saml_attributes[$roleMapping];
-
-            foreach ($samlRoles as $samlRole) {
-                if (in_array($samlRole, $siteadminMapping)) {
-                    $roles[] = 'siteadmin';
-                }
-                if (in_array($samlRole, $coursecreatorMapping)) {
-                    $roles[] = 'coursecreator';
-                }
-                if (in_array($samlRole, $managerMapping)) {
-                    $roles[] = 'manager';
+        foreach (array('siteadmin', 'coursecreator', 'manager') as $role) {
+            $mapping = array_filter(array_map('trim', explode(',', $this->config->{'saml_role_'.$role.'_map'} ?? '')), 'strlen');
+            foreach ($samlroles as $samlrole) {
+                if (in_array(trim($samlrole), $mapping, true)) {
+                    $roles[] = $role;
+                    break;
                 }
             }
         }
-        return array_unique($roles);
+        return $roles;
     }
 
     /**
-    * Sync roles for this user - usually creator
+    * Gives the user the roles sent by the IdP and, if the setting is on, takes away the ones that it does not send.
+    * Only the roles that have a mapping are removed.
     *
     * @param $user object user object (without system magic quotes)
     */
     public function sync_roles($user) {
         global $CFG, $DB;
 
-        $newRoles = $this->obtain_roles();
+        $newroles = $this->obtain_roles();
+        $removable = array();
+        if (!empty($this->config->saml_remove_roles) && trim($this->config->field_map_role ?? '') !== '') {
+            foreach (array('siteadmin', 'coursecreator', 'manager') as $role) {
+                if (trim($this->config->{'saml_role_'.$role.'_map'} ?? '', ' ,') !== '' && !in_array($role, $newroles)) {
+                    $removable[] = $role;
+                }
+            }
+        }
 
-        // Process siteadmin (special, they are stored at mdl_config)
-        if (in_array('siteadmin', $newRoles)) {
-            $siteadmins = explode(',', $CFG->siteadmins);
-            if (!in_array($user->id, $siteadmins)) {
+        // Process siteadmin (special, they are stored at mdl_config). The list may have changed during this request,
+        // and two logins at the same time must not overwrite the change of each other.
+        $lock = \core\lock\lock_config::get_lock_factory('auth_onelogin_saml')->get_lock('siteadmins', 10);
+        try {
+            $siteadmins = $oldadmins = array_filter(explode(',', $DB->get_field('config', 'value', array('name' => 'siteadmins'))));
+            if (in_array('siteadmin', $newroles) && !in_array($user->id, $siteadmins)) {
                 $siteadmins[] = $user->id;
-                $newAdmins = implode(',', $siteadmins);
-                set_config('siteadmins', $newAdmins);
+            } else if (in_array('siteadmin', $removable)) {
+                // The last administrator that can log in is never removed: nobody could manage the site.
+                $others = array_diff($siteadmins, array($user->id));
+                if ($others && $DB->record_exists_select('user', "deleted = 0 AND suspended = 0 AND confirmed = 1 AND auth <> 'nologin' AND id IN (".implode(',', array_map('intval', $others)).')')) {
+                    $siteadmins = $others;
+                }
+            }
+            if (count($siteadmins) != count($oldadmins)) {
+                set_config('siteadmins', implode(',', $siteadmins));
+                add_to_config_log('siteadmins', implode(',', $oldadmins), implode(',', $siteadmins), 'core');
+            }
+        } finally {
+            if ($lock) {
+                $lock->release();
             }
         }
 
         // Process coursecreator and manager
-        $syscontext = context_system::instance();
-        if (in_array('coursecreator', $newRoles)) {
-            $creatorrole = $DB->get_record('role', array('shortname'=>'coursecreator'), '*', MUST_EXIST);
-            role_assign($creatorrole->id, $user->id, $syscontext);
-        }
-        if (in_array('manager', $newRoles)) {
-            $managerrole = $DB->get_record('role', array('shortname'=>'manager'), '*', MUST_EXIST);
-            role_assign($managerrole->id, $user->id, $syscontext);
+        $contextid = context_system::instance()->id;
+        foreach (array('coursecreator', 'manager') as $shortname) {
+            // The administrator may have deleted or renamed the role.
+            if (!$roleid = $DB->get_field('role', 'id', array('shortname' => $shortname))) {
+                continue;
+            }
+            if (in_array($shortname, $newroles)) {
+                role_assign($roleid, $user->id, $contextid);
+            } else if (in_array($shortname, $removable)) {
+                role_unassign($roleid, $user->id, $contextid);
+            }
         }
     }
 
@@ -255,9 +261,14 @@ class auth_plugin_onelogin_saml extends auth_plugin_base {
     }
 
     public function loginpage_hook() {
-        global $CFG;
+        global $CFG, $SESSION;
         // Prevent username from being shown on login page after logout
         $CFG->nolastloggedin = true;
+
+        if (!empty($SESSION->loginerrormsg) || !optional_param('loginredirect', 1, PARAM_BOOL)) {
+            // The form shows the error of the previous attempt.
+            return;
+        }
 
         if (!isset($_GET['normal']) && (empty($_POST['username']) && empty($_POST['password']))) {
             $init_sso_url = $CFG->wwwroot.'/auth/onelogin_saml/index.php';
@@ -265,18 +276,35 @@ class auth_plugin_onelogin_saml extends auth_plugin_base {
         }
     }
 
+    /**
+    * Called by the logout page of Moodle, after the validation of the sesskey and before it closes the session.
+    */
     public function logoutpage_hook() {
-        global $SESSION, $CFG;
+        global $SESSION, $redirect;
 
-        $logout_url = $CFG->wwwroot.'/auth/onelogin_saml/index.php?logout=1';
+        set_moodle_cookie('nobody');
 
-        if (!isset($SESSION->isSAMLSessionControlled)) {
-            $logout_url .= '&normal';
+        if (!empty($this->config->saml_logout_redirect_url)) {
+            $redirect = $this->config->saml_logout_redirect_url;
         }
 
-        require_logout();
-        set_moodle_cookie('nobody');
-        redirect($logout_url);
+        if (!empty($SESSION->isSAMLSessionControlled) && !empty($this->config->saml_slo) && !empty($this->config->idp_slo_target_url)) {
+            require_once(__DIR__.'/functions.php');
+            try {
+                $auth = new Auth(auth_onelogin_saml_get_settings());
+                $redirect = $auth->logout(
+                    $redirect,
+                    array(),
+                    $SESSION->onelogin_saml_nameID ?? null,
+                    $SESSION->onelogin_saml_session_index ?? null,
+                    true,
+                    $SESSION->onelogin_saml_nameid_format ?? null
+                );
+            } catch (\Throwable $e) {
+                // The session of Moodle is closed anyway.
+                debugging('auth_onelogin_saml: '.$e->getMessage(), DEBUG_DEVELOPER);
+            }
+        }
     }
 
     /**
@@ -285,17 +313,21 @@ class auth_plugin_onelogin_saml extends auth_plugin_base {
     public function test_settings() {
         global $CFG, $OUTPUT;
 
-	require_once 'functions.php';
+        require_once(__DIR__.'/functions.php');
 
         $pluginconfig = get_config('auth_onelogin_saml');
 
         $settings = auth_onelogin_saml_get_settings();
 
-        echo $OUTPUT->notification('Debug mode '. ($settings['debug']?'<strong>on</strong>. '."In production turn it off":'<strong>off</strong>'), 'userinfobox notifysuccess');
-        echo $OUTPUT->notification('Strict mode '. ($settings['strict']?'<strong>on</strong>':'<strong>off</strong>. '."In production we recommend to turn it on."), 'userinfobox notifysuccess');
+        echo $OUTPUT->notification('Debug mode '. (!empty($pluginconfig->saml_debug_mode)?'<strong>on</strong>. '."In production turn it off":'<strong>off</strong>'), 'userinfobox notifysuccess');
+        if ($settings['strict']) {
+            echo $OUTPUT->notification('Strict mode <strong>on</strong>', 'userinfobox notifysuccess');
+        } else {
+            echo $OUTPUT->notification('Strict mode <strong>off</strong>. '.get_string('strictwarning', 'auth_onelogin_saml'), 'userinfobox notifyproblem');
+        }
 
-        $spPrivatekey = $settings['sp']['x509cert'];
-        $spCert = $settings['sp']['privateKey'];
+        $spPrivatekey = $pluginconfig->sp_privatekey ?? '';
+        $spCert = $pluginconfig->sp_x509cert ?? '';
 
         try {
             $samlSettings = new Settings($settings);

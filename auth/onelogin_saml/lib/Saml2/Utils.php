@@ -1,16 +1,15 @@
 <?php
+
 /**
  * This file is part of php-saml.
- *
- * (c) OneLogin Inc
  *
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
  *
  * @package OneLogin
- * @author  OneLogin Inc <saml-info@onelogin.com>
- * @license MIT https://github.com/onelogin/php-saml/blob/master/LICENSE
- * @link    https://github.com/onelogin/php-saml
+ * @author  Sixto Martin <sixto.martin.garcia@gmail.com>
+ * @license MIT https://github.com/SAML-Toolkits/php-saml/blob/master/LICENSE
+ * @link    https://github.com/SAML-Toolkits/php-saml
  */
 
 namespace OneLogin\Saml2;
@@ -18,23 +17,42 @@ namespace OneLogin\Saml2;
 use RobRichards\XMLSecLibs\XMLSecurityKey;
 use RobRichards\XMLSecLibs\XMLSecurityDSig;
 use RobRichards\XMLSecLibs\XMLSecEnc;
-
 use DOMDocument;
 use DOMElement;
 use DOMNodeList;
 use DomNode;
 use DOMXPath;
 use Exception;
+use Throwable;
 
 /**
- * Utils of OneLogin PHP Toolkit
+ * Utils of SAML PHP Toolkit
  *
  * Defines several often used methods
  */
 class Utils
 {
-    const RESPONSE_SIGNATURE_XPATH = "/samlp:Response/ds:Signature";
-    const ASSERTION_SIGNATURE_XPATH = "/samlp:Response/saml:Assertion/ds:Signature";
+    public const RESPONSE_SIGNATURE_XPATH = "/samlp:Response/ds:Signature";
+    public const ASSERTION_SIGNATURE_XPATH = "/samlp:Response/saml:Assertion/ds:Signature";
+
+    /**
+     * Transforms accepted on a received Signature Reference. SAML only needs
+     * enveloped-signature plus canonicalization (XPath/XSLT are rejected).
+     */
+    public const ALLOWED_SIGNATURE_TRANSFORMS = array(
+        'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+        XMLSecurityDSig::EXC_C14N,
+        XMLSecurityDSig::EXC_C14N_COMMENTS,
+        XMLSecurityDSig::C14N,
+        XMLSecurityDSig::C14N_COMMENTS
+    );
+
+    public const ALLOWED_CANONICALIZATION_METHODS = array(
+        XMLSecurityDSig::EXC_C14N,
+        XMLSecurityDSig::EXC_C14N_COMMENTS,
+        XMLSecurityDSig::C14N,
+        XMLSecurityDSig::C14N_COMMENTS
+    );
 
     /**
      * @var bool Control if the `Forwarded-For-*` headers are used
@@ -57,7 +75,7 @@ class Utils
     private static $_protocolRegex = '@^https?://@i';
 
     /**
-     * @var int|null
+     * @var int|string|null The value set by setSelfPort (getSelfPort normalizes it to an integer)
      */
     private static $_port;
 
@@ -73,7 +91,7 @@ class Utils
      * @param DOMDocument $dom The document where load the xml.
      * @param string      $xml The XML string to be loaded.
      *
-     * @return DOMDocument|false $dom The result of load the XML at the DOMDocument
+     * @return DOMDocument|false $dom The result of loading the XML at the DOMDocument
      *
      * @throws Exception
      */
@@ -82,11 +100,7 @@ class Utils
         assert($dom instanceof DOMDocument);
         assert(is_string($xml));
 
-        $oldEntityLoader = libxml_disable_entity_loader(true);
-
-        $res = $dom->loadXML($xml);
-
-        libxml_disable_entity_loader($oldEntityLoader);
+        $res = $dom->loadXML($xml, LIBXML_NONET);
 
         foreach ($dom->childNodes as $child) {
             if ($child->nodeType === XML_DOCUMENT_TYPE_NODE) {
@@ -111,12 +125,13 @@ class Utils
      * @param string|DOMDocument $xml    The XML string or document which should be validated.
      * @param string             $schema The schema filename which should be used.
      * @param bool               $debug  To disable/enable the debug mode
+     * @param string             $schemaPath Change schema path
      *
      * @return string|DOMDocument $dom  string that explains the problem or the DOMDocument
      *
      * @throws Exception
      */
-    public static function validateXML($xml, $schema, $debug = false)
+    public static function validateXML($xml, $schema, $debug = false, $schemaPath = null)
     {
         assert(is_string($xml) || $xml instanceof DOMDocument);
         assert(is_string($schema));
@@ -127,17 +142,20 @@ class Utils
         if ($xml instanceof DOMDocument) {
             $dom = $xml;
         } else {
-            $dom = new DOMDocument;
+            $dom = new DOMDocument();
             $dom = self::loadXML($dom, $xml);
             if (!$dom) {
                 return 'unloaded_xml';
             }
         }
 
-        $schemaFile = __DIR__ . '/schemas/' . $schema;
-        $oldEntityLoader = libxml_disable_entity_loader(false);
+        if (isset($schemaPath)) {
+            $schemaFile = $schemaPath . $schema;
+        } else {
+            $schemaFile = __DIR__ . '/schemas/' . $schema;
+        }
+
         $res = $dom->schemaValidate($schemaFile);
-        libxml_disable_entity_loader($oldEntityLoader);
         if (!$res) {
             $xmlErrors = libxml_get_errors();
             syslog(LOG_INFO, 'Error validating the metadata: '.var_export($xmlErrors, true));
@@ -163,7 +181,7 @@ class Utils
      * (Standard importNode with deep copy
      *  mangles nested default namespaces)
      *
-     * The reference node must not be a DomDocument
+     * The reference node must not be a DOMDocument
      * It CAN be the top element of a document
      * Returns the copied node in the target document
      *
@@ -198,24 +216,27 @@ class Utils
     /**
      * Returns a x509 cert (adding header & footer if required).
      *
-     * @param string $cert  A x509 unformated cert
-     * @param bool   $heads True if we want to include head and footer
+     * @param string $x509cert  A x509 unformatted cert
+     * @param bool   $heads     True if we want to include head and footer
      *
      * @return string $x509 Formatted cert
      */
-    public static function formatCert($cert, $heads = true)
+    public static function formatCert($x509cert, $heads = true)
     {
-        $x509cert = str_replace(array("\x0D", "\r", "\n"), "", $cert);
-        if (!empty($x509cert)) {
-            $x509cert = str_replace('-----BEGIN CERTIFICATE-----', "", $x509cert);
-            $x509cert = str_replace('-----END CERTIFICATE-----', "", $x509cert);
-            $x509cert = str_replace(' ', '', $x509cert);
-
-            if ($heads) {
-                $x509cert = "-----BEGIN CERTIFICATE-----\n".chunk_split($x509cert, 64, "\n")."-----END CERTIFICATE-----\n";
-            }
-
+        if (is_null($x509cert)) {
+            return;
         }
+
+        if (strpos($x509cert, '-----BEGIN CERTIFICATE-----') !== false) {
+            $x509cert = static::getStringBetween($x509cert, '-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----');
+        }
+
+        $x509cert = str_replace(["\x0d", "\r", "\n", "\t", " "], '', $x509cert);
+
+        if ($heads && $x509cert !== '') {
+            $x509cert = "-----BEGIN CERTIFICATE-----\n".chunk_split($x509cert, 64, "\n")."-----END CERTIFICATE-----\n";
+        }
+
         return $x509cert;
     }
 
@@ -229,7 +250,11 @@ class Utils
      */
     public static function formatPrivateKey($key, $heads = true)
     {
-        $key = str_replace(array("\x0D", "\r", "\n"), "", $key);
+        if (is_null($key)) {
+            return;
+        }
+
+        $key = str_replace(array("\x0D", "\r", "\n", "\t"), "", $key);
         if (!empty($key)) {
             if (strpos($key, '-----BEGIN PRIVATE KEY-----') !== false) {
                 $key = Utils::getStringBetween($key, '-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----');
@@ -238,7 +263,7 @@ class Utils
                 if ($heads) {
                     $key = "-----BEGIN PRIVATE KEY-----\n".chunk_split($key, 64, "\n")."-----END PRIVATE KEY-----\n";
                 }
-            } else if (strpos($key, '-----BEGIN RSA PRIVATE KEY-----') !== false) {
+            } elseif (strpos($key, '-----BEGIN RSA PRIVATE KEY-----') !== false) {
                 $key = Utils::getStringBetween($key, '-----BEGIN RSA PRIVATE KEY-----', '-----END RSA PRIVATE KEY-----');
                 $key = str_replace(' ', '', $key);
 
@@ -288,6 +313,7 @@ class Utils
      * @param bool   $stay       True if we want to stay (returns the url string) False to redirect
      *
      * @return string|null $url
+     * @phpstan-return ($stay is true ? string : never)
      *
      * @throws Error
      */
@@ -303,7 +329,12 @@ class Utils
          * Verify that the URL matches the regex for the protocol.
          * By default this will check for http and https
          */
-        $wrongProtocol = !preg_match(self::$_protocolRegex, $url);
+        if (isset(self::$_protocolRegex)) {
+            $protocol = self::$_protocolRegex;
+        } else {
+            $protocol = "";
+        }
+        $wrongProtocol = !preg_match($protocol, $url);
         $url = filter_var($url, FILTER_VALIDATE_URL);
         if ($wrongProtocol || empty($url)) {
             throw new Error(
@@ -322,7 +353,7 @@ class Utils
         foreach ($parameters as $name => $value) {
             if ($value === null) {
                 $param = urlencode($name);
-            } else if (is_array($value)) {
+            } elseif (is_array($value)) {
                 $param = "";
                 foreach ($value as $val) {
                     $param .= urlencode($name) . "[]=" . urlencode($val). '&';
@@ -350,9 +381,9 @@ class Utils
         exit();
     }
 
-     /**
-     * @param $protocolRegex string
-     */
+    /**
+    * @param $protocolRegex string
+    */
     public static function setProtocolRegex($protocolRegex)
     {
         if (!empty($protocolRegex)) {
@@ -367,23 +398,29 @@ class Utils
      */
     public static function setBaseURL($baseurl)
     {
+        if ($baseurl === true) {
+            return;
+        }
+
         if (!empty($baseurl)) {
             $baseurlpath = '/';
             $matches = array();
             if (preg_match('#^https?://([^/]*)/?(.*)#i', $baseurl, $matches)) {
                 if (strpos($baseurl, 'https://') === false) {
                     self::setSelfProtocol('http');
-                    $port = '80';
+                    $port = 80;
                 } else {
                     self::setSelfProtocol('https');
-                    $port = '443';
+                    $port = 443;
                 }
 
                 $currentHost = $matches[1];
                 if (false !== strpos($currentHost, ':')) {
                     list($currentHost, $possiblePort) = explode(':', $matches[1], 2);
-                    if (is_numeric($possiblePort)) {
-                        $port = $possiblePort;
+                    // A port that is not valid is ignored: the default one of the protocol is used
+                    $validPort = self::normalizePort($possiblePort);
+                    if ($validPort !== null) {
+                        $port = $validPort;
                     }
                 }
 
@@ -396,10 +433,10 @@ class Utils
                 self::setBaseURLPath($baseurlpath);
             }
         } else {
-                self::$_host = null;
-                self::$_protocol = null;
-                self::$_port = null;
-                self::$_baseurlpath = null;
+            self::$_host = null;
+            self::$_protocol = null;
+            self::$_port = null;
+            self::$_baseurlpath = null;
         }
     }
 
@@ -439,7 +476,7 @@ class Utils
 
         $portnumber = self::getSelfPort();
 
-        if (isset($portnumber) && ($portnumber != '80') && ($portnumber != '443')) {
+        if (isset($portnumber) && ($portnumber !== 80) && ($portnumber !== 443)) {
             $port = ':' . $portnumber;
         }
 
@@ -461,7 +498,7 @@ class Utils
     {
         if (empty($baseurlpath)) {
             self::$_baseurlpath = null;
-        } else if ($baseurlpath == '/') {
+        } elseif ($baseurlpath === '/') {
             self::$_baseurlpath = '/';
         } else {
             self::$_baseurlpath = '/' . trim($baseurlpath, '/') . '/';
@@ -484,7 +521,7 @@ class Utils
         if (self::$_host) {
             $currentHost = self::$_host;
         } elseif (self::getProxyVars() && array_key_exists('HTTP_X_FORWARDED_HOST', $_SERVER)) {
-            $currentHost = $_SERVER['HTTP_X_FORWARDED_HOST'];
+            $currentHost = trim(explode(',', $_SERVER['HTTP_X_FORWARDED_HOST'])[0]);
         } elseif (array_key_exists('HTTP_HOST', $_SERVER)) {
             $currentHost = $_SERVER['HTTP_HOST'];
         } elseif (array_key_exists('SERVER_NAME', $_SERVER)) {
@@ -500,7 +537,7 @@ class Utils
     }
 
     /**
-     * @param int $port The port number to use when constructing URLs
+     * @param int|string|null $port The port number to use when constructing URLs (an integer, or a string with an integer)
      */
     public static function setSelfPort($port)
     {
@@ -508,7 +545,8 @@ class Utils
     }
 
     /**
-     * @param string $protocol The protocol to identify as using, usually http or https
+     * @param string|bool|array $protocol The protocol to identify as using, usually http or https
+     *                                    (true is https, and the first value is used if it is an array)
      */
     public static function setSelfProtocol($protocol)
     {
@@ -523,13 +561,30 @@ class Utils
         $protocol = 'http';
         if (self::$_protocol) {
             $protocol = self::$_protocol;
-        } elseif (self::getSelfPort() == 443) {
+        } elseif (self::getSelfPort() === 443) {
             $protocol = 'https';
         } elseif (self::getProxyVars() && isset($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
             $protocol = $_SERVER['HTTP_X_FORWARDED_PROTO'];
         } elseif (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') {
             $protocol = 'https';
         }
+
+        // The values of a header (as PSR-7 returns them): the first one is the protocol
+        if (is_array($protocol)) {
+            $protocol = reset($protocol);
+        }
+
+        if ($protocol === true) {
+            $protocol = 'https';
+        }
+        if (!is_string($protocol)) {
+            $protocol = 'http';
+        }
+
+        // The header of a chain of proxies lists the protocol of each one ('https,http'): the first
+        // one is the protocol (as the first host is the host of X-Forwarded-Host)
+        $protocol = trim(explode(',', $protocol, 2)[0]);
+
         return $protocol;
     }
 
@@ -551,16 +606,26 @@ class Utils
     }
 
     /**
-     * @return null|string The port number used for the request
+     * Returns the port number used for the request. It is the first one that is available of the one
+     * set by setSelfPort, X-Forwarded-Port (if the proxy vars are enabled), SERVER_PORT or the port
+     * of the host header. The values that come from $_SERVER are strings, but the port is always
+     * returned as an integer.
+     *
+     * @return null|int The port number used for the request, null if it is not known or if the value
+     *                  that was read is not a port number (an integer from 1 to 65535)
      */
     public static function getSelfPort()
     {
         $portnumber = null;
         if (self::$_port) {
             $portnumber = self::$_port;
-        } else if (self::getProxyVars() && isset($_SERVER["HTTP_X_FORWARDED_PORT"])) {
+        } elseif (self::getProxyVars() && isset($_SERVER["HTTP_X_FORWARDED_PORT"])) {
             $portnumber = $_SERVER["HTTP_X_FORWARDED_PORT"];
-        } else if (isset($_SERVER["SERVER_PORT"])) {
+            // The header of a chain of proxies lists the port of each one ('8443, 80'): the first one is the port
+            if (is_string($portnumber)) {
+                $portnumber = explode(',', $portnumber, 2)[0];
+            }
+        } elseif (isset($_SERVER["SERVER_PORT"])) {
             $portnumber = $_SERVER["SERVER_PORT"];
         } else {
             $currentHost = self::getRawHost();
@@ -568,12 +633,26 @@ class Utils
             // strip the port
             if (false !== strpos($currentHost, ':')) {
                 list($currentHost, $port) = explode(':', $currentHost, 2);
-                if (is_numeric($port)) {
-                    $portnumber = $port;
-                }
+                $portnumber = $port;
             }
         }
-        return $portnumber;
+        return self::normalizePort($portnumber);
+    }
+
+    /**
+     * @param mixed $port A port number, as an integer or as a string
+     *
+     * @return null|int The port number as an integer, null if the value is not a port number (an integer from 1 to 65535)
+     */
+    private static function normalizePort($port)
+    {
+        if (!is_int($port) && !is_string($port)) {
+            return null;
+        }
+
+        $port = filter_var($port, FILTER_VALIDATE_INT, array('options' => array('min_range' => 1, 'max_range' => 65535)));
+
+        return $port === false ? null : $port;
     }
 
     /**
@@ -583,7 +662,7 @@ class Utils
      */
     public static function isHTTPS()
     {
-        return self::getSelfProtocol() == 'https';
+        return self::getSelfProtocol() === 'https';
     }
 
     /**
@@ -622,7 +701,7 @@ class Utils
         if (!empty($_SERVER['REQUEST_URI'])) {
             $route = $_SERVER['REQUEST_URI'];
             if (!empty($_SERVER['QUERY_STRING'])) {
-                $route = str_replace($_SERVER['QUERY_STRING'], '', $route);
+                $route = self::strLreplace($_SERVER['QUERY_STRING'], '', $route);
                 if (substr($route, -1) == '?') {
                     $route = substr($route, 0, -1);
                 }
@@ -635,7 +714,24 @@ class Utils
         }
 
         $selfRoutedURLNoQuery = $selfURLhost . $route;
+
+        $pos = strpos($selfRoutedURLNoQuery, "?");
+        if ($pos !== false) {
+            $selfRoutedURLNoQuery = substr($selfRoutedURLNoQuery, 0, $pos);
+        }
+
         return $selfRoutedURLNoQuery;
+    }
+
+    public static function strLreplace($search, $replace, $subject)
+    {
+        $pos = strrpos($subject, $search);
+
+        if ($pos !== false) {
+            $subject = substr_replace($subject, $replace, $pos, strlen($search));
+        }
+
+        return $subject;
     }
 
     /**
@@ -678,8 +774,13 @@ class Utils
         if (!empty($baseURLPath)) {
             $result = $baseURLPath;
             if (!empty($info)) {
-                $path = explode('/', $info);
-                $extractedInfo = array_pop($path);
+                $extractedInfo = $info;
+                if ($baseURLPath !== '/') {
+                    // Remove base path from the path info.
+                    $extractedInfo = str_replace($baseURLPath, '', $info);
+                }
+                // Remove starting and ending slash.
+                $extractedInfo = trim($extractedInfo, '/');
                 if (!empty($extractedInfo)) {
                     $result .= $extractedInfo;
                 }
@@ -697,10 +798,35 @@ class Utils
      */
     public static function extractOriginalQueryParam($name)
     {
-        $index = strpos($_SERVER['QUERY_STRING'], $name.'=');
-        $substring = substr($_SERVER['QUERY_STRING'], $index + strlen($name) + 1);
-        $end = strpos($substring, '&');
-        return $end ? substr($substring, 0, strpos($substring, '&')) : $substring;
+        if (!isset($_SERVER['QUERY_STRING']) || empty($_SERVER['QUERY_STRING'])) {
+            return '';
+        }
+
+        foreach (explode('&', $_SERVER['QUERY_STRING']) as $parameter) {
+            $parts = explode('=', $parameter, 2);
+            if ($parts[0] === $name) {
+                return isset($parts[1]) ? $parts[1] : '';
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Returns the name that PHP gives at $_GET to a field of the query
+     * string: the name is URL-decoded, its leading spaces are dropped and
+     * it ends at a NUL byte or at the '[' of an array.
+     *
+     * So " SAMLRequest", "%53AMLRequest", "SAMLRequest%00x" and
+     * "SAMLRequest[]" are all the SAMLRequest parameter for PHP.
+     *
+     * @param string $rawName Name of the field, as it was sent
+     *
+     * @return string
+     */
+    private static function getParsedQueryParamName($rawName)
+    {
+        $name = ltrim(urldecode($rawName), ' ');
+        return substr($name, 0, strcspn($name, "\0["));
     }
 
     /**
@@ -710,7 +836,7 @@ class Utils
      */
     public static function generateUniqueID()
     {
-        return 'ONELOGIN_' . sha1(uniqid((string)mt_rand(), true));
+        return 'ONELOGIN_' . sha1(random_bytes(20));
     }
 
     /**
@@ -740,6 +866,10 @@ class Utils
      */
     public static function parseSAML2Time($time)
     {
+        if (empty($time)) {
+            return null;
+        }
+
         $matches = array();
 
         /* We use a very strict regex to parse the timestamp. */
@@ -868,6 +998,7 @@ class Utils
      * @param string|int|null $validUntil    The valid until date, as a string or as a timestamp
      *
      * @return int|null $expireTime  The expiration time.
+    * @phpstan-return int|null
      *
      * @throws Exception
      */
@@ -903,7 +1034,7 @@ class Utils
      *
      * @return DOMNodeList The queried nodes
      */
-    public static function query(DOMDocument $dom, $query, DOMElement $context = null)
+    public static function query(DOMDocument $dom, $query, ?DOMElement $context = null)
     {
         $xpath = new DOMXPath($dom);
         $xpath->registerNamespace('samlp', Constants::NS_SAMLP);
@@ -925,15 +1056,11 @@ class Utils
     /**
      * Checks if the session is started or not.
      *
-     * @return bool true if the sessíon is started
+     * @return bool true if the session is started
      */
     public static function isSessionStarted()
     {
-        if (PHP_VERSION_ID >= 50400) {
-            return session_status() === PHP_SESSION_ACTIVE ? true : false;
-        } else {
-            return session_id() === '' ? false : true;
-        }
+        return session_status() === PHP_SESSION_ACTIVE;
     }
 
     /**
@@ -941,12 +1068,12 @@ class Utils
      */
     public static function deleteLocalSession()
     {
-
         if (Utils::isSessionStarted()) {
+            session_unset();
             session_destroy();
+        } else {
+            $_SESSION = array();
         }
-
-        unset($_SESSION);
     }
 
     /**
@@ -977,7 +1104,10 @@ class Utils
                 if (strncmp($curData, '-----END CERTIFICATE', 20) == 0) {
                     break;
                 }
-                $data .= trim($curData);
+                if (isset($curData)) {
+                    $curData = trim($curData);
+                }
+                $data .= $curData;
             }
         }
 
@@ -1010,6 +1140,9 @@ class Utils
      */
     public static function formatFingerPrint($fingerprint)
     {
+        if (is_null($fingerprint)) {
+            return;
+        }
         $formatedFingerprint = str_replace(':', '', $fingerprint);
         $formatedFingerprint = strtolower($formatedFingerprint);
         return $formatedFingerprint;
@@ -1023,12 +1156,13 @@ class Utils
      * @param string|null $format SP Format
      * @param string|null $cert   IdP Public cert to encrypt the nameID
      * @param string|null $nq     IdP Name Qualifier
+     * @param string|null $encAlg Encryption algorithm
      *
      * @return string $nameIDElement DOMElement | XMLSec nameID
      *
      * @throws Exception
      */
-    public static function generateNameId($value, $spnq, $format = null, $cert = null, $nq = null)
+    public static function generateNameId($value, $spnq, $format = null, $cert = null, $nq = null, $encAlg = XMLSecurityKey::AES128_CBC)
     {
 
         $doc = new DOMDocument();
@@ -1048,14 +1182,15 @@ class Utils
         $doc->appendChild($nameId);
 
         if (!empty($cert)) {
-            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_1_5, array('type'=>'public'));
+            // RSA-1.5 key transport is rejected by default by xmlseclibs 4 receivers
+            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_OAEP_MGF1P, array('type' => 'public'));
             $seckey->loadKey($cert);
 
             $enc = new XMLSecEnc();
             $enc->setNode($nameId);
             $enc->type = XMLSecEnc::Element;
 
-            $symmetricKey = new XMLSecurityKey(XMLSecurityKey::AES128_CBC);
+            $symmetricKey = new XMLSecurityKey($encAlg);
             $symmetricKey->generateSessionKey();
             $enc->encryptKey($seckey, $symmetricKey);
 
@@ -1114,7 +1249,7 @@ class Utils
             if ($subCodeEntry->length == 1) {
                 $status['msg'] = $subCodeEntry->item(0)->getAttribute('Value');
             }
-        } else if ($messageEntry->length == 1) {
+        } elseif ($messageEntry->length == 1) {
             $msg = $messageEntry->item(0)->textContent;
             $status['msg'] = $msg;
         }
@@ -1123,25 +1258,83 @@ class Utils
     }
 
     /**
+     * Checks the Destination attribute of the root element of a SAML message
+     * (Response, LogoutRequest or LogoutResponse) against the URL where the
+     * message was received.
+     *
+     * The check depends on these security settings:
+     *  - requireDestination: a message with no Destination attribute is rejected.
+     *  - relaxDestinationValidation: an empty Destination attribute is accepted.
+     *  - destinationStrictlyMatches: the Destination must be the current URL
+     *    and not only start with it.
+     *
+     * @param DOMDocument $dom        The SAML message as XML
+     * @param array       $security   The security settings
+     * @param string      $currentURL The URL where the message was received (routed URL)
+     * @param string      $type       The name of the message, used in the error messages
+     *
+     * @return void
+     *
+     * @throws ValidationError
+     */
+    public static function checkDestination(DOMDocument $dom, array $security, $currentURL, $type = 'response')
+    {
+        if (!$dom->documentElement->hasAttribute('Destination')) {
+            if (!empty($security['requireDestination'])) {
+                throw new ValidationError(
+                    "The $type has no Destination value",
+                    ValidationError::MISSING_DESTINATION
+                );
+            }
+            return;
+        }
+
+        $destination = trim($dom->documentElement->getAttribute('Destination'));
+        if (empty($destination)) {
+            if (empty($security['relaxDestinationValidation'])) {
+                throw new ValidationError(
+                    "The $type has an empty Destination value",
+                    ValidationError::EMPTY_DESTINATION
+                );
+            }
+            return;
+        }
+
+        $strictlyMatches = !empty($security['destinationStrictlyMatches']);
+        $urlComparisonLength = $strictlyMatches ? strlen($destination) : strlen($currentURL);
+        if (strncmp($destination, $currentURL, $urlComparisonLength) !== 0) {
+            $currentURLNoRouted = self::getSelfURLNoQuery();
+            $urlComparisonLength = $strictlyMatches ? strlen($destination) : strlen($currentURLNoRouted);
+            if (strncmp($destination, $currentURLNoRouted, $urlComparisonLength) !== 0) {
+                throw new ValidationError(
+                    "The $type was received at $currentURL instead of $destination",
+                    ValidationError::WRONG_DESTINATION
+                );
+            }
+        }
+    }
+
+    /**
      * Decrypts an encrypted element.
      *
-     * @param DOMElement     $encryptedData The encrypted data.
-     * @param XMLSecurityKey $inputKey      The decryption key.
-     * @param bool           $formatOutput  Format or not the output.
+     * @param DOMElement     $encryptedData           The encrypted data.
+     * @param XMLSecurityKey $inputKey                The decryption key.
+     * @param bool           $formatOutput            Format or not the output.
+     * @param bool           $allowRSA15KeyTransport  Allow RSA-1.5 key transport (legacy interop).
+     * @param bool           $allowCBCEncryption      Accept data encrypted with CBC (unauthenticated).
      *
      * @return DOMElement  The decrypted element.
      *
      * @throws ValidationError
      */
-    public static function decryptElement(DOMElement $encryptedData, XMLSecurityKey $inputKey, $formatOutput = true)
+    public static function decryptElement(DOMElement $encryptedData, XMLSecurityKey $inputKey, $formatOutput = true, $allowRSA15KeyTransport = false, $allowCBCEncryption = true)
     {
-
-        $enc = new XMLSecEnc();
+        $enc = self::createDecryptionContext($allowRSA15KeyTransport, $allowCBCEncryption);
 
         $enc->setNode($encryptedData);
         $enc->type = $encryptedData->getAttribute("Type");
 
-        $symmetricKey = $enc->locateKey($encryptedData);
+        $symmetricKey = self::locateDecryptionKey($enc, $encryptedData);
         if (!$symmetricKey) {
             throw new ValidationError(
                 'Could not locate key algorithm in encrypted data.',
@@ -1149,7 +1342,7 @@ class Utils
             );
         }
 
-        $symmetricKeyInfo = $enc->locateKeyInfo($symmetricKey);
+        $symmetricKeyInfo = self::locateDecryptionKeyInfo($enc, $symmetricKey);
         if (!$symmetricKeyInfo) {
             throw new ValidationError(
                 "Could not locate <dsig:KeyInfo> for the encrypted key.",
@@ -1158,11 +1351,12 @@ class Utils
         }
 
         $inputKeyAlgo = $inputKey->getAlgorithm();
+        $encKey = null;
         if ($symmetricKeyInfo->isEncrypted) {
             $symKeyInfoAlgo = $symmetricKeyInfo->getAlgorithm();
 
-            if ($symKeyInfoAlgo === XMLSecurityKey::RSA_OAEP_MGF1P && $inputKeyAlgo === XMLSecurityKey::RSA_1_5) {
-                $inputKeyAlgo = XMLSecurityKey::RSA_OAEP_MGF1P;
+            if (in_array($symKeyInfoAlgo, array(XMLSecurityKey::RSA_OAEP_MGF1P, XMLSecurityKey::RSA_OAEP), true) && $inputKeyAlgo === XMLSecurityKey::RSA_1_5) {
+                $inputKeyAlgo = $symKeyInfoAlgo;
             }
 
             if ($inputKeyAlgo !== $symKeyInfoAlgo) {
@@ -1186,21 +1380,6 @@ class Utils
                 );
             }
 
-            $key = $encKey->decryptKey($symmetricKeyInfo);
-            if (strlen($key) != $keySize) {
-                $encryptedKey = $encKey->getCipherValue();
-                $pkey = openssl_pkey_get_details($symmetricKeyInfo->key);
-                $pkey = sha1(serialize($pkey), true);
-                $key = sha1($encryptedKey . $pkey, true);
-
-                /* Make sure that the key has the correct length. */
-                if (strlen($key) > $keySize) {
-                    $key = substr($key, 0, $keySize);
-                } elseif (strlen($key) < $keySize) {
-                    $key = str_pad($key, $keySize);
-                }
-            }
-            $symmetricKey->loadKey($key);
         } else {
             $symKeyAlgo = $symmetricKey->getAlgorithm();
             if ($inputKeyAlgo !== $symKeyAlgo) {
@@ -1214,44 +1393,66 @@ class Utils
             $symmetricKey = $inputKey;
         }
 
-        $decrypted = $enc->decryptNode($symmetricKey, false);
+        // From here on every failure depends on the decrypted bytes, so all of
+        // them are reported the same way to avoid a padding/parsing oracle.
+        $useInternalErrors = libxml_use_internal_errors(true);
+        try {
+            if ($encKey !== null) {
+                $key = $encKey->decryptKey($symmetricKeyInfo);
+                if (strlen($key) != $keySize) {
+                    // Deterministic substitute key, derived from the encrypted key and the
+                    // SP private key, so a bad key transport is indistinguishable from a good one.
+                    // (xmlseclibs 4 keeps keys as PEM strings, not OpenSSL handles)
+                    $encryptedKey = $encKey->getCipherValue();
+                    $key = hash_hmac('sha256', $encryptedKey, $symmetricKeyInfo->key, true);
 
-        $xml = '<root xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'.$decrypted.'</root>';
-        $newDoc = new DOMDocument();
-        if ($formatOutput) {
-            $newDoc->preserveWhiteSpace = false;
-            $newDoc->formatOutput = true;
-        }
-        $newDoc = self::loadXML($newDoc, $xml);
-        if (!$newDoc) {
+                    /* Make sure that the key has the correct length. */
+                    if (strlen($key) > $keySize) {
+                        $key = substr($key, 0, $keySize);
+                    } elseif (strlen($key) < $keySize) {
+                        $key = str_pad($key, $keySize);
+                    }
+                }
+                $symmetricKey->loadKey($key);
+            }
+
+            $decrypted = $enc->decryptNode($symmetricKey, false);
+
+            $xml = '<root xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'.$decrypted.'</root>';
+            $newDoc = new DOMDocument();
+            if ($formatOutput) {
+                $newDoc->preserveWhiteSpace = false;
+                $newDoc->formatOutput = true;
+            }
+            $newDoc = self::loadXML($newDoc, $xml);
+            // The decrypted content must be an element (not text, a comment...)
+            if (!$newDoc || !($newDoc->firstChild->firstChild instanceof DOMElement)) {
+                throw new Exception('Invalid decrypted element');
+            }
+        } catch (Throwable $e) {
             throw new ValidationError(
-                'Failed to parse decrypted XML.',
-                ValidationError::INVALID_XML_FORMAT
+                XMLSecurityKey::DECRYPTION_FAILURE,
+                ValidationError::DECRYPTION_FAILED
             );
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($useInternalErrors);
         }
 
-        $decryptedElement = $newDoc->firstChild->firstChild;
-        if ($decryptedElement === null) {
-            throw new ValidationError(
-                'Missing encrypted element.',
-                ValidationError::MISSING_ENCRYPTED_ELEMENT
-            );
-        }
-
-        return $decryptedElement;
+        return $newDoc->firstChild->firstChild;
     }
 
-     /**
-      * Converts a XMLSecurityKey to the correct algorithm.
-      *
-      * @param XMLSecurityKey $key       The key.
-      * @param string         $algorithm The desired algorithm.
-      * @param string         $type      Public or private key, defaults to public.
-      *
-      * @return XMLSecurityKey The new key.
-      *
-      * @throws Exception
-      */
+    /**
+     * Converts a XMLSecurityKey to the correct algorithm.
+     *
+     * @param XMLSecurityKey $key       The key.
+     * @param string         $algorithm The desired algorithm.
+     * @param string         $type      Public or private key, defaults to public.
+     *
+     * @return XMLSecurityKey The new key.
+     *
+     * @throws Exception
+     */
     public static function castKey(XMLSecurityKey $key, $algorithm, $type = 'public')
     {
         assert(is_string($algorithm));
@@ -1266,15 +1467,17 @@ class Utils
             throw new Exception('Unsupported signing algorithm.');
         }
 
-        $keyInfo = openssl_pkey_get_details($key->key);
-        if ($keyInfo === false) {
+        // xmlseclibs 4 keeps the key material as a PEM string, so it can be reloaded as is
+        if (!is_string($key->key) || $key->key === '') {
             throw new Exception('Unable to get key details from XMLSecurityKey.');
         }
-        if (!isset($keyInfo['key'])) {
-            throw new Exception('Missing key in public key details.');
+        $newKey = new XMLSecurityKey($algorithm, array('type' => $type));
+        $cert = $key->getX509Certificate();
+        if ($cert !== null) {
+            $newKey->loadKey($cert, false, true);
+        } else {
+            $newKey->loadKey($key->key);
         }
-        $newKey = new XMLSecurityKey($algorithm, array('type'=>$type));
-        $newKey->loadKey($keyInfo['key']);
         return $newKey;
     }
 
@@ -1298,7 +1501,7 @@ class Utils
     }
 
     /**
-     * Adds signature key and senders certificate to an element (Message or Assertion).
+     * Adds signature key and sender's certificate to an element (Message or Assertion).
      *
      * @param string|DOMDocument $xml             The element we should sign
      * @param string             $key             The private key
@@ -1367,7 +1570,7 @@ class Utils
      * Validates a signature (Message or Assertion).
      *
      * @param string|\DomNode   $xml            The element we should validate
-     * @param string|null       $cert           The pubic cert
+     * @param string|null       $cert           The public cert
      * @param string|null       $fingerprint    The fingerprint of the public cert
      * @param string|null       $fingerprintalg The algorithm used to get the fingerprint
      * @param string|null       $xpath          The xpath of the signed element
@@ -1381,7 +1584,7 @@ class Utils
     {
         if ($xml instanceof DOMDocument) {
             $dom = clone $xml;
-        } else if ($xml instanceof DOMElement) {
+        } elseif ($xml instanceof DOMElement) {
             $dom = clone $xml->ownerDocument;
         } else {
             $dom = new DOMDocument();
@@ -1412,12 +1615,29 @@ class Utils
             throw new Exception('Unsupported signing algorithm.');
         }
 
+        self::validateSignatureStructure($objDSig);
+
         $objXMLSecDSig->canonicalizeSignedInfo();
 
         try {
             $retVal = $objXMLSecDSig->validateReference();
         } catch (Exception $e) {
             throw $e;
+        }
+
+        // Before verifying the signature, confirm the signature covers the element it is attached to.
+        // Extra security measure to prevent certain types of attacks.
+        $covered = false;
+        foreach ($objXMLSecDSig->getValidatedNodes() ?: array() as $validatedNode) {
+            for ($node = $objDSig->parentNode; $node !== null; $node = $node->parentNode) {
+                if ($node->isSameNode($validatedNode)) {
+                    $covered = true;
+                    break 2;
+                }
+            }
+        }
+        if (!$covered) {
+            throw new Exception('The Signature does not cover the element it is attached to');
         }
 
         XMLSecEnc::staticLocateKeyInfo($objKey, $objDSig);
@@ -1444,9 +1664,11 @@ class Utils
                 }
             } else {
                 if (!empty($fingerprint)) {
+                    // The KeyInfo is not signed, so the message may carry no certificate (or an empty one):
+                    // there is nothing to compare the fingerprint with
                     $domCert = $objKey->getX509Certificate();
-                    $domCertFingerprint = Utils::calculateX509Fingerprint($domCert, $fingerprintalg);
-                    if (Utils::formatFingerPrint($fingerprint) == $domCertFingerprint) {
+                    $domCertFingerprint = empty($domCert) ? null : Utils::calculateX509Fingerprint($domCert, $fingerprintalg);
+                    if ($domCertFingerprint !== null && Utils::formatFingerPrint($fingerprint) === $domCertFingerprint) {
                         $objKey->loadKey($domCert, false, true);
                         if ($objXMLSecDSig->verify($objKey) === 1) {
                             $valid = true;
@@ -1457,6 +1679,174 @@ class Utils
             }
         }
         return $valid;
+    }
+
+    /**
+     * Checks that a received ds:Signature only uses what SAML needs before
+     * xmlseclibs processes it: it evaluates Reference transforms (XPath
+     * included) before any cryptographic check, accepts a DOCTYPE, picks
+     * the first node when a Reference URI matches several and follows
+     * RetrievalMethod/EncryptedKey references of the KeyInfo without a depth
+     * limit (the KeyInfo is not covered by the signature).
+     *
+     * @param DOMElement $signatureNode The ds:Signature element
+     *
+     * @throws Exception
+     */
+    public static function validateSignatureStructure(DOMElement $signatureNode)
+    {
+        $dom = $signatureNode->ownerDocument;
+        if ($dom->doctype !== null) {
+            throw new Exception('Detected use of DOCTYPE/ENTITY in XML, disabled to prevent XXE/XEE attacks');
+        }
+
+        $xpath = new DOMXPath($dom);
+        $xpath->registerNamespace('ds', Constants::NS_DS);
+
+        $signedInfo = $xpath->query('./ds:SignedInfo', $signatureNode);
+        if ($signedInfo->length != 1 || $xpath->query('./ds:SignatureValue', $signatureNode)->length != 1) {
+            throw new Exception('Invalid Signature structure');
+        }
+        $signedInfo = $signedInfo->item(0);
+
+        // Matched by local name, as xmlseclibs does
+        $keyReferences = $xpath->query('./ds:KeyInfo/*[local-name()="RetrievalMethod" or local-name()="EncryptedKey"]', $signatureNode);
+        if ($keyReferences->length > 0) {
+            throw new Exception('Unsupported KeyInfo in the Signature');
+        }
+
+        $canonicalizationMethod = $xpath->query('./ds:CanonicalizationMethod', $signedInfo);
+        if ($canonicalizationMethod->length != 1
+            || !in_array($canonicalizationMethod->item(0)->getAttribute('Algorithm'), self::ALLOWED_CANONICALIZATION_METHODS, true)
+        ) {
+            throw new Exception('Unsupported CanonicalizationMethod in the Signature');
+        }
+
+        $signatureMethod = $xpath->query('./ds:SignatureMethod', $signedInfo);
+        if ($signatureMethod->length != 1
+            || !self::isSupportedSigningAlgorithm($signatureMethod->item(0)->getAttribute('Algorithm'))
+        ) {
+            throw new Exception('Unsupported signing algorithm.');
+        }
+
+        $reference = $xpath->query('./ds:Reference', $signedInfo);
+        if ($reference->length != 1) {
+            throw new Exception('Unexpected number of Reference nodes found for signature');
+        }
+        $reference = $reference->item(0);
+        if ($xpath->query('./ds:DigestMethod', $reference)->length != 1
+            || $xpath->query('./ds:DigestValue', $reference)->length != 1
+            || $xpath->query('./ds:Transforms', $reference)->length > 1
+        ) {
+            throw new Exception('Invalid Reference structure in the Signature');
+        }
+        foreach ($xpath->query('./ds:Transforms/ds:Transform', $reference) as $transform) {
+            if (!in_array($transform->getAttribute('Algorithm'), self::ALLOWED_SIGNATURE_TRANSFORMS, true)) {
+                throw new Exception('Unsupported Transform in the Signature');
+            }
+        }
+
+        $uri = $reference->getAttribute('URI');
+        if ($uri !== '') {
+            if (strlen($uri) < 2 || $uri[0] !== '#') {
+                throw new Exception('Reference URI must point to an element of the same document');
+            }
+
+            $id = substr($uri, 1);
+            $matches = 0;
+            foreach ($xpath->query('//@ID | //@Id') as $attr) {
+                if ($attr->value === $id) {
+                    $matches++;
+                }
+            }
+            if ($matches != 1) {
+                throw new Exception('Reference URI identifies multiple nodes');
+            }
+        }
+    }
+
+    /**
+     * Creates an XMLSecEnc instance configured for decryption.
+     *
+     * @param bool $allowRSA15KeyTransport Allow RSA-1.5 key transport (legacy interop).
+     * @param bool $allowCBCEncryption     Accept data encrypted with CBC (unauthenticated). If false only AES-GCM is accepted.
+     *
+     * @return XMLSecEnc
+     */
+    public static function createDecryptionContext($allowRSA15KeyTransport = false, $allowCBCEncryption = true)
+    {
+        $enc = new XMLSecEnc();
+        $enc->allowRSA15KeyTransport = $allowRSA15KeyTransport;
+        if (!$allowCBCEncryption) {
+            $enc->allowedDataAlgorithms = XMLSecEnc::DEFAULT_DATA_ALGORITHMS;
+        }
+
+        return $enc;
+    }
+
+    /**
+     * Locates the data encryption key (algorithm) of an EncryptedData node,
+     * enforcing the algorithm policy of the decryption context (allowCBCEncryption).
+     *
+     * @param XMLSecEnc    $enc  Decryption context, see createDecryptionContext
+     * @param DomNode|null $node The EncryptedData node, the node of the context if null
+     *
+     * @return XMLSecurityKey|null
+     *
+     * @throws ValidationError ENCRYPTION_ALGORITHM_NOT_ALLOWED if the algorithm is not allowed
+     * @throws Exception
+     */
+    public static function locateDecryptionKey(XMLSecEnc $enc, $node = null)
+    {
+        try {
+            return $enc->locateKey($node);
+        } catch (Exception $e) {
+            throw self::toEncryptionAlgorithmError($e);
+        }
+    }
+
+    /**
+     * Locates the KeyInfo of a data encryption key (resolving its EncryptedKey),
+     * enforcing the algorithm policy of the decryption context (allowRSA15KeyTransport).
+     *
+     * @param XMLSecEnc      $enc Decryption context, see createDecryptionContext
+     * @param XMLSecurityKey $key The data encryption key, see locateDecryptionKey
+     *
+     * @return XMLSecurityKey|null
+     *
+     * @throws ValidationError ENCRYPTION_ALGORITHM_NOT_ALLOWED if the algorithm is not allowed
+     * @throws Exception
+     */
+    public static function locateDecryptionKeyInfo(XMLSecEnc $enc, XMLSecurityKey $key)
+    {
+        try {
+            return $enc->locateKeyInfo($key);
+        } catch (Exception $e) {
+            throw self::toEncryptionAlgorithmError($e);
+        }
+    }
+
+    /**
+     * Converts the exception raised by xmlseclibs when its algorithm policy rejects the
+     * encryption algorithm selected by the message into a ValidationError with the
+     * ENCRYPTION_ALGORITHM_NOT_ALLOWED code. Any other exception is returned unchanged.
+     *
+     * @param Exception $e
+     *
+     * @return Exception
+     */
+    private static function toEncryptionAlgorithmError(Exception $e)
+    {
+        $message = $e->getMessage();
+        if (strpos($message, 'RSA-1.5 key transport is disabled') === 0) {
+            $message .= ". Enable the allowRSA15KeyTransport security setting to accept it";
+        } elseif (strpos($message, 'Data encryption algorithm is not allowed') === 0) {
+            $message .= ". Enable the allowCBCEncryption security setting to accept it";
+        } elseif (strpos($message, 'Key transport algorithm is not allowed') !== 0) {
+            return $e;
+        }
+
+        return new ValidationError($message, ValidationError::ENCRYPTION_ALGORITHM_NOT_ALLOWED);
     }
 
     /**
@@ -1479,13 +1869,61 @@ class Utils
             $signAlg = $getData['SigAlg'];
         }
 
+
         if ($retrieveParametersFromServer) {
+            if (!isset($_SERVER['QUERY_STRING']) || empty($_SERVER['QUERY_STRING'])) {
+                throw new Error(
+                    "No query string provided",
+                    Error::INVALID_PARAMETER
+                );
+            }
+            $keys = ["SAMLRequest", "SAMLResponse", "RelayState", "SigAlg", "Signature"];
+            $queryKeys = array();
+            foreach (explode('&', $_SERVER['QUERY_STRING']) as $parameter) {
+                $parts = explode('=', $parameter, 2);
+                $queryKeys[] = self::getParsedQueryParamName($parts[0]);
+            }
+            $queryKeyCounts = array_count_values($queryKeys);
+            foreach ($keys as $key) {
+                if (isset($queryKeyCounts[$key]) && $queryKeyCounts[$key] > 1) {
+                    throw new Error(
+                        "Duplicate parameter in query string",
+                        Error::INVALID_PARAMETER
+                    );
+                }
+            }
+            if (isset($queryKeyCounts['SAMLRequest']) && isset($queryKeyCounts['SAMLResponse'])) {
+                throw new Error(
+                    "Both SAMLRequest and SAMLResponse provided",
+                    Error::INVALID_PARAMETER
+                );
+            }
+
+            // The signature is verified over the fields as they were sent,
+            // but the message is processed from the parsed ones: reject the
+            // message if they do not hold the same value
+            foreach (array($messageType, 'RelayState', 'SigAlg') as $key) {
+                if (isset($getData[$key]) && urldecode(Utils::extractOriginalQueryParam($key)) !== $getData[$key]) {
+                    throw new Error(
+                        "The ".$key." parameter does not match the one of the query string",
+                        Error::INVALID_PARAMETER
+                    );
+                }
+            }
+
             $signedQuery = $messageType.'='.Utils::extractOriginalQueryParam($messageType);
             if (isset($getData['RelayState'])) {
                 $signedQuery .= '&RelayState='.Utils::extractOriginalQueryParam('RelayState');
             }
             $signedQuery .= '&SigAlg='.Utils::extractOriginalQueryParam('SigAlg');
         } else {
+            if (isset($getData['SAMLRequest']) && isset($getData['SAMLResponse'])) {
+                throw new Error(
+                    "Both SAMLRequest and SAMLResponse provided",
+                    Error::INVALID_PARAMETER
+                );
+            }
+
             $signedQuery = $messageType.'='.urlencode($getData[$messageType]);
             if (isset($getData['RelayState'])) {
                 $signedQuery .= '&RelayState='.urlencode($getData['RelayState']);
@@ -1493,7 +1931,7 @@ class Utils
             $signedQuery .= '&SigAlg='.urlencode($signAlg);
         }
 
-        if ($messageType == "SAMLRequest") {
+        if ($messageType === "SAMLRequest") {
             $strMessageType = "Logout Request";
         } else {
             $strMessageType = "Logout Response";
@@ -1517,12 +1955,12 @@ class Utils
             $objKey = new XMLSecurityKey(XMLSecurityKey::RSA_SHA1, array('type' => 'public'));
             $objKey->loadKey($cert, false, true);
 
-            if ($signAlg != XMLSecurityKey::RSA_SHA1) {
+            if ($signAlg !== XMLSecurityKey::RSA_SHA1) {
                 try {
                     $objKey = Utils::castKey($objKey, $signAlg, 'public');
                 } catch (Exception $e) {
                     $ex = new ValidationError(
-                        "Invalid signAlg in the recieved ".$strMessageType,
+                        "Invalid signAlg in the received ".$strMessageType,
                         ValidationError::INVALID_SIGNATURE
                     );
                     if (count($multiCerts) == 1) {
@@ -1531,7 +1969,7 @@ class Utils
                 }
             }
 
-            if ($objKey->verifySignature($signedQuery, base64_decode($_GET['Signature'])) === 1) {
+            if ($objKey->verifySignature($signedQuery, base64_decode($getData['Signature'])) === 1) {
                 $signatureValid = true;
                 break;
             }

@@ -1,27 +1,26 @@
 <?php
+
 /**
  * This file is part of php-saml.
- *
- * (c) OneLogin Inc
  *
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
  *
  * @package OneLogin
- * @author  OneLogin Inc <saml-info@onelogin.com>
- * @license MIT https://github.com/onelogin/php-saml/blob/master/LICENSE
- * @link    https://github.com/onelogin/php-saml
+ * @author  Sixto Martin <sixto.martin.garcia@gmail.com>
+ * @license MIT https://github.com/SAML-Toolkits/php-saml/blob/master/LICENSE
+ * @link    https://github.com/SAML-Toolkits/php-saml
  */
 
 namespace OneLogin\Saml2;
 
 use RobRichards\XMLSecLibs\XMLSecurityKey;
 use RobRichards\XMLSecLibs\XMLSecEnc;
-
 use DOMDocument;
 use DOMNodeList;
 use DOMXPath;
 use Exception;
+use Throwable;
 
 /**
  * SAML 2 Authentication Response
@@ -64,11 +63,33 @@ class Response
     public $encrypted = false;
 
     /**
+     * The response contains an encrypted nameId in the assertion.
+     *
+     * @var bool
+     */
+    public $encryptedNameId = false;
+
+    /**
      * After validation, if it fail this var has the cause of the problem
      *
      * @var Exception|null
      */
     private $_error;
+
+    /**
+     * If the message was rejected before or while decrypting it (invalid message signature,
+     * or encryption algorithm not allowed by the settings), this var has the cause (reported by isValid)
+     *
+     * @var Exception|null
+     */
+    private $_preDecryptionError;
+
+    /**
+     * If the signature of the message was already validated
+     *
+     * @var bool
+     */
+    private $_responseSignatureValidated = false;
 
     /**
      * NotOnOrAfter value of a valid SubjectConfirmationData node
@@ -109,10 +130,85 @@ class Response
         // Quick check for the presence of EncryptedAssertion
         $encryptedAssertionNodes = $this->document->getElementsByTagName('EncryptedAssertion');
         if ($encryptedAssertionNodes->length !== 0) {
-            $this->decryptedDocument = clone $this->document;
+            try {
+                $this->validateMessageSignatureBeforeDecryption();
+            } catch (Throwable $e) {
+                // If the validation fails, isValid() reports the cause
+                $this->_preDecryptionError = $e instanceof Exception ? $e : new ValidationError(
+                    "Signature validation failed. SAML Response rejected",
+                    ValidationError::INVALID_SIGNATURE
+                );
+                return;
+            }
+            try {
+                $this->decryptedDocument = $this->decryptAssertion(clone $this->document);
+            } catch (Throwable $e) {
+                // If the decryption fails (no private key, algorithm not allowed, decryption error...)
+                // isValid() reports the cause. The assertion is not available.
+                $this->_preDecryptionError = $e instanceof Exception ? $e : new ValidationError(
+                    XMLSecurityKey::DECRYPTION_FAILURE,
+                    ValidationError::DECRYPTION_FAILED
+                );
+                return;
+            }
             $this->encrypted = true;
-            $this->decryptedDocument = $this->decryptAssertion($this->decryptedDocument);
         }
+    }
+
+    /**
+     * When signed messages are required, the Response signature also covers the
+     * EncryptedAssertion, so it is verified before decrypting: tampered
+     * ciphertexts never reach the decryption code (no padding oracle).
+     * Only checked on strict mode.
+     *
+     * @throws Exception
+     * @throws ValidationError
+     */
+    private function validateMessageSignatureBeforeDecryption()
+    {
+        // We only pre validate the signature of the Response if strict mode is enabled, otherwise we validate signature later.
+        if (!$this->_settings->isStrict()) {
+            return;
+        }
+
+        $security = $this->_settings->getSecurityData();
+        $hasSignedResponse = Utils::query($this->document, Utils::RESPONSE_SIGNATURE_XPATH)->length == 1;
+        if ($hasSignedResponse) {
+            $idpData = $this->_settings->getIdPData();
+            $multiCerts = null;
+            if (isset($idpData['x509certMulti']['signing']) && !empty($idpData['x509certMulti']['signing'])) {
+                $multiCerts = $idpData['x509certMulti']['signing'];
+            }
+            $this->_responseSignatureValidated = $this->validateResponseSignature($idpData['x509cert'], $idpData['certFingerprint'], $idpData['certFingerprintAlgorithm'], $multiCerts);
+        } elseif ($security['wantMessagesSigned']) {
+            throw new ValidationError(
+                "The Message of the Response is not signed and the SP requires it",
+                ValidationError::NO_SIGNED_MESSAGE
+            );
+        }
+    }
+
+    /**
+     * Validates the signature of the Response (on the original document)
+     *
+     * @param string|null $cert           The public cert of the IdP
+     * @param string|null $fingerprint    The fingerprint of the public cert
+     * @param string|null $fingerprintalg The algorithm used to get the fingerprint
+     * @param array|null  $multiCerts     Multiple public certs
+     *
+     * @return bool True only if the signature of the Response is valid
+     *
+     * @throws ValidationError
+     */
+    private function validateResponseSignature($cert, $fingerprint, $fingerprintalg, $multiCerts)
+    {
+        if (!Utils::validateSign($this->document, $cert, $fingerprint, $fingerprintalg, Utils::RESPONSE_SIGNATURE_XPATH, $multiCerts)) {
+            throw new ValidationError(
+                "Signature validation failed. SAML Response rejected",
+                ValidationError::INVALID_SIGNATURE
+            );
+        }
+        return true;
     }
 
     /**
@@ -129,8 +225,13 @@ class Response
     {
         $this->_error = null;
         try {
+            // The message was rejected before or while decrypting it
+            if ($this->_preDecryptionError !== null) {
+                throw $this->_preDecryptionError;
+            }
+
             // Check SAML version
-            if ($this->document->documentElement->getAttribute('Version') != '2.0') {
+            if ($this->document->documentElement->getAttribute('Version') !== '2.0') {
                 throw new ValidationError(
                     "Unsupported SAML version",
                     ValidationError::UNSUPPORTED_SAML_VERSION
@@ -153,6 +254,13 @@ class Response
                     ValidationError::WRONG_NUMBER_OF_ASSERTIONS
                 );
             }
+            // Check SAML version on Assertion
+            if (!$this->checkAssertionSamlVersion()) {
+                throw new ValidationError(
+                    "Unsupported SAML version on the Assertion",
+                    ValidationError::UNSUPPORTED_SAML_VERSION
+                );
+            }
 
             $idpData = $this->_settings->getIdPData();
             $idPEntityId = $idpData['entityId'];
@@ -172,7 +280,7 @@ class Response
 
                 if ($security['wantXMLValidation']) {
                     $errorXmlMsg = "Invalid SAML Response. Not match the saml-schema-protocol-2.0.xsd";
-                    $res = Utils::validateXML($this->document, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive());
+                    $res = Utils::validateXML($this->document, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive(), $this->_settings->getSchemasPath());
                     if (!$res instanceof DOMDocument) {
                         throw new ValidationError(
                             $errorXmlMsg,
@@ -182,7 +290,7 @@ class Response
 
                     // If encrypted, check also the decrypted document
                     if ($this->encrypted) {
-                        $res = Utils::validateXML($this->decryptedDocument, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive());
+                        $res = Utils::validateXML($this->decryptedDocument, 'saml-schema-protocol-2.0.xsd', $this->_settings->isDebugActive(), $this->_settings->getSchemasPath());
                         if (!$res instanceof DOMDocument) {
                             throw new ValidationError(
                                 $errorXmlMsg,
@@ -195,16 +303,31 @@ class Response
 
                 $currentURL = Utils::getSelfRoutedURLNoQuery();
 
+                $responseInResponseTo = null;
                 if ($this->document->documentElement->hasAttribute('InResponseTo')) {
                     $responseInResponseTo = $this->document->documentElement->getAttribute('InResponseTo');
                 }
 
-                // Check if the InResponseTo of the Response matchs the ID of the AuthNRequest (requestId) if provided
-                if (isset($requestId) && isset($responseInResponseTo) && $requestId != $responseInResponseTo) {
+                if (!isset($requestId) && isset($responseInResponseTo) && $security['rejectUnsolicitedResponsesWithInResponseTo']) {
                     throw new ValidationError(
-                        "The InResponseTo of the Response: $responseInResponseTo, does not match the ID of the AuthNRequest sent by the SP: $requestId",
+                        "The Response has an InResponseTo attribute: " . $responseInResponseTo . " while no InResponseTo was expected",
                         ValidationError::WRONG_INRESPONSETO
                     );
+                }
+
+                // Check if the InResponseTo of the Response matchs the ID of the AuthNRequest (requestId) if provided
+                if (isset($requestId) && $requestId !== $responseInResponseTo) {
+                    if ($responseInResponseTo == null) {
+                        throw new ValidationError(
+                            "No InResponseTo at the Response, but it must be provided and be the same as the requestId of the AuthNRequest sent by the SP: $requestId",
+                            ValidationError::WRONG_INRESPONSETO
+                        );
+                    } else {
+                        throw new ValidationError(
+                            "The InResponseTo of the Response: $responseInResponseTo, does not match the ID of the AuthNRequest sent by the SP: $requestId",
+                            ValidationError::WRONG_INRESPONSETO
+                        );
+                    }
                 }
 
                 if (!$this->encrypted && $security['wantAssertionsEncrypted']) {
@@ -214,14 +337,12 @@ class Response
                     );
                 }
 
-                if ($security['wantNameIdEncrypted']) {
-                    $encryptedIdNodes = $this->_queryAssertion('/saml:Subject/saml:EncryptedID/xenc:EncryptedData');
-                    if ($encryptedIdNodes->length != 1) {
-                        throw new ValidationError(
-                            "The NameID of the Response is not encrypted and the SP requires it",
-                            ValidationError::NO_ENCRYPTED_NAMEID
-                        );
-                    }
+                $this->encryptedNameId = $this->encryptedNameId || $this->_queryAssertion('/saml:Subject/saml:EncryptedID/xenc:EncryptedData')->length > 0;
+                if (!$this->encryptedNameId && $security['wantNameIdEncrypted']) {
+                    throw new ValidationError(
+                        "The NameID of the Response is not encrypted and the SP requires it",
+                        ValidationError::NO_ENCRYPTED_NAMEID
+                    );
                 }
 
                 // Validate Conditions element exists
@@ -232,7 +353,7 @@ class Response
                     );
                 }
 
-                // Validate Asserion timestamps
+                // Validate Assertion timestamps
                 $this->validateTimestamps();
 
                 // Validate AuthnStatement element exists and is unique
@@ -253,38 +374,14 @@ class Response
                 }
 
                 // Check destination
-                if ($this->document->documentElement->hasAttribute('Destination')) {
-                    $destination = trim($this->document->documentElement->getAttribute('Destination'));
-                    if (empty($destination)) {
-                        if (!$security['relaxDestinationValidation']) {
-                            throw new ValidationError(
-                                "The response has an empty Destination value",
-                                ValidationError::EMPTY_DESTINATION
-                            );
-                        }
-                    } else {
-                        if (strpos($destination, $currentURL) !== 0) {
-                            $currentURLNoRouted = Utils::getSelfURLNoQuery();
-
-                            if (strpos($destination, $currentURLNoRouted) !== 0) {
-                                throw new ValidationError(
-                                    "The response was received at $currentURL instead of $destination",
-                                    ValidationError::WRONG_DESTINATION
-                                );
-                            }
-                        }
-                    }
-                }
+                Utils::checkDestination($this->document, $security, $currentURL, 'response');
 
                 // Check audience
                 $validAudiences = $this->getAudiences();
                 if (!empty($validAudiences) && !in_array($spEntityId, $validAudiences, true)) {
+                    $validAudiencesStr = implode(',', $validAudiences);
                     throw new ValidationError(
-                        sprintf(
-                            "Invalid audience for this Response (expected '%s', got '%s')",
-                            $spEntityId,
-                            implode(',', $validAudiences)
-                        ),
+                        "Invalid audience for this Response (expected '".$spEntityId."', got '".$validAudiencesStr."')",
                         ValidationError::WRONG_AUDIENCE
                     );
                 }
@@ -292,12 +389,14 @@ class Response
                 // Check the issuers
                 $issuers = $this->getIssuers();
                 foreach ($issuers as $issuer) {
-                    $trimmedIssuer = trim($issuer);
-                    if (empty($trimmedIssuer) || $trimmedIssuer !== $idPEntityId) {
-                        throw new ValidationError(
-                            "Invalid issuer in the Assertion/Response (expected '$idPEntityId', got '$trimmedIssuer')",
-                            ValidationError::WRONG_ISSUER
-                        );
+                    if (isset($issuer)) {
+                        $trimmedIssuer = trim($issuer);
+                        if (empty($trimmedIssuer) || $trimmedIssuer !== $idPEntityId) {
+                            throw new ValidationError(
+                                "Invalid issuer in the Assertion/Response (expected '".$idPEntityId."', got '".$trimmedIssuer."')",
+                                ValidationError::WRONG_ISSUER
+                            );
+                        }
                     }
                 }
 
@@ -314,7 +413,7 @@ class Response
                 $anySubjectConfirmation = false;
                 $subjectConfirmationNodes = $this->_queryAssertion('/saml:Subject/saml:SubjectConfirmation');
                 foreach ($subjectConfirmationNodes as $scn) {
-                    if ($scn->hasAttribute('Method') && $scn->getAttribute('Method') != Constants::CM_BEARER) {
+                    if ($scn->hasAttribute('Method') && $scn->getAttribute('Method') !== Constants::CM_BEARER) {
                         continue;
                     }
                     $subjectConfirmationDataNodes = $scn->getElementsByTagName('SubjectConfirmationData');
@@ -324,7 +423,7 @@ class Response
                         $scnData = $subjectConfirmationDataNodes->item(0);
                         if ($scnData->hasAttribute('InResponseTo')) {
                             $inResponseTo = $scnData->getAttribute('InResponseTo');
-                            if (isset($responseInResponseTo) && $responseInResponseTo != $inResponseTo) {
+                            if (isset($responseInResponseTo) && $responseInResponseTo !== $inResponseTo) {
                                 continue;
                             }
                         }
@@ -378,17 +477,6 @@ class Response
                 }
             }
 
-            // Detect case not supported
-            if ($this->encrypted) {
-                $encryptedIDNodes = Utils::query($this->decryptedDocument, '/samlp:Response/saml:Assertion/saml:Subject/saml:EncryptedID');
-                if ($encryptedIDNodes->length > 0) {
-                    throw new ValidationError(
-                        'Unsigned SAML Response that contains a signed and encrypted Assertion with encrypted nameId is not supported.',
-                        ValidationError::NOT_SUPPORTED
-                    );
-                }
-            }
-
             if (empty($signedElements) || (!$hasSignedResponse && !$hasSignedAssertion)) {
                 throw new ValidationError(
                     'No Signature found. SAML Response rejected',
@@ -406,12 +494,9 @@ class Response
                     $multiCerts = $idpData['x509certMulti']['signing'];
                 }
 
-                // If find a Signature on the Response, validates it checking the original response
-                if ($hasSignedResponse && !Utils::validateSign($this->document, $cert, $fingerprint, $fingerprintalg, Utils::RESPONSE_SIGNATURE_XPATH, $multiCerts)) {
-                    throw new ValidationError(
-                        "Signature validation failed. SAML Response rejected",
-                        ValidationError::INVALID_SIGNATURE
-                    );
+                // If find a Signature on the Response, validates it checking the original response, if not already validated
+                if ($hasSignedResponse && !$this->_responseSignatureValidated) {
+                    $this->_responseSignatureValidated = $this->validateResponseSignature($cert, $fingerprint, $fingerprintalg, $multiCerts);
                 }
 
                 // If find a Signature on the Assertion (decrypted assertion if was encrypted)
@@ -423,6 +508,13 @@ class Response
                     );
                 }
             }
+
+            // Once the validation is done, if there is an EncryptedID we can decrypt it here so if it is
+            // using a not allowed method, the decryption errors will be reported here
+            if ($this->_queryAssertion('/saml:Subject/saml:EncryptedID/xenc:EncryptedData')->length > 0) {
+                $this->getNameIdData();
+            }
+
             return true;
         } catch (Exception $e) {
             $this->_error = $e;
@@ -448,7 +540,7 @@ class Response
 
     /**
      * @return string|null the ID of the assertion in the Response
-     * 
+     *
      * @throws ValidationError
      */
     public function getAssertionId()
@@ -498,6 +590,26 @@ class Response
     }
 
     /**
+     * Checks that the Assertion element has Version="2.0".
+     *
+     * The Assertion is looked up as validateNumAssertions() does, without using the
+     * Reference of the Signature: a Response where the signed Assertion can not be
+     * located is not a version problem, the validations that come later reject it.
+     *
+     * @return boolean false if an Assertion has a Version that is not "2.0"
+     */
+    public function checkAssertionSamlVersion()
+    {
+        $document = $this->encrypted ? $this->decryptedDocument : $this->document;
+        foreach ($document->getElementsByTagName('Assertion') as $assertionNode) {
+            if ($assertionNode->getAttribute('Version') !== '2.0') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Checks that the samlp:Response/saml:Assertion/saml:Conditions element exists and is unique.
      *
      * @return boolean true if the Conditions element exists and is unique
@@ -538,7 +650,10 @@ class Response
 
         $entries = $this->_queryAssertion('/saml:Conditions/saml:AudienceRestriction/saml:Audience');
         foreach ($entries as $entry) {
-            $value = trim($entry->textContent);
+            $value = $entry->textContent;
+            if (isset($value)) {
+                $value = trim($value);
+            }
             if (!empty($value)) {
                 $audiences[] = $value;
             }
@@ -597,11 +712,24 @@ class Response
         if ($encryptedIdDataEntries->length == 1) {
             $encryptedData = $encryptedIdDataEntries->item(0);
 
-            $key = $this->_settings->getSPkey();
-            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_1_5, array('type'=>'private'));
-            $seckey->loadKey($key);
+            $pem = $this->_settings->getSPkey();
 
-            $nameId = Utils::decryptElement($encryptedData, $seckey);
+            if (empty($pem)) {
+                throw new Error(
+                    "No private key available, check settings",
+                    Error::PRIVATE_KEY_NOT_FOUND
+                );
+            }
+            $seckey = new XMLSecurityKey(XMLSecurityKey::RSA_1_5, array('type' => 'private'));
+            $seckey->loadKey($pem);
+
+            $security = $this->_settings->getSecurityData();
+            $nameId = Utils::decryptElement(
+                $encryptedData,
+                $seckey,
+                allowRSA15KeyTransport: $security['allowRSA15KeyTransport'],
+                allowCBCEncryption: $security['allowCBCEncryption']
+            );
 
         } else {
             $entries = $this->_queryAssertion('/saml:Subject/saml:NameID');
@@ -612,8 +740,8 @@ class Response
 
         $nameIdData = array();
 
+        $security = $this->_settings->getSecurityData();
         if (!isset($nameId)) {
-            $security = $this->_settings->getSecurityData();
             if ($security['wantNameId']) {
                 throw new ValidationError(
                     "NameID not found in the assertion of the Response",
@@ -621,7 +749,7 @@ class Response
                 );
             }
         } else {
-            if ($this->_settings->isStrict() && empty($nameId->nodeValue)) {
+            if ($this->_settings->isStrict() && $security['wantNameId'] && empty($nameId->nodeValue)) {
                 throw new ValidationError(
                     "An empty NameID value found",
                     ValidationError::EMPTY_NAMEID
@@ -631,12 +759,12 @@ class Response
 
             foreach (array('Format', 'SPNameQualifier', 'NameQualifier') as $attr) {
                 if ($nameId->hasAttribute($attr)) {
-                    if ($this->_settings->isStrict() && $attr == 'SPNameQualifier') {
+                    if ($this->_settings->isStrict() && $attr === 'SPNameQualifier') {
                         $spData = $this->_settings->getSPData();
                         $spEntityId = $spData['entityId'];
-                        if ($spEntityId != $nameId->getAttribute($attr)) {
+                        if ($spEntityId !== $nameId->getAttribute($attr)) {
                             throw new ValidationError(
-                                "The SPNameQualifier value mistmatch the SP entityID value.",
+                                "The SPNameQualifier value mismatch the SP entityID value.",
                                 ValidationError::SP_NAME_QUALIFIER_NAME_MISMATCH
                             );
                         }
@@ -788,6 +916,9 @@ class Response
     {
         $attributes = array();
         $entries = $this->_queryAssertion('/saml:AttributeStatement/saml:Attribute');
+
+        $security = $this->_settings->getSecurityData();
+        $allowRepeatAttributeName = $security['allowRepeatAttributeName'];
         /** @var $entry DOMNode */
         foreach ($entries as $entry) {
             $attributeKeyNode = $entry->attributes->getNamedItem($keyName);
@@ -795,20 +926,27 @@ class Response
                 continue;
             }
             $attributeKeyName = $attributeKeyNode->nodeValue;
-            if (in_array($attributeKeyName, array_keys($attributes))) {
-                throw new ValidationError(
-                    "Found an Attribute element with duplicated ".$keyName,
-                    ValidationError::DUPLICATED_ATTRIBUTE_NAME_FOUND
-                );
+            if (in_array($attributeKeyName, array_keys($attributes), true)) {
+                if (!$allowRepeatAttributeName) {
+                    throw new ValidationError(
+                        "Found an Attribute element with duplicated ".$keyName,
+                        ValidationError::DUPLICATED_ATTRIBUTE_NAME_FOUND
+                    );
+                }
             }
             $attributeValues = array();
             foreach ($entry->childNodes as $childNode) {
                 $tagName = ($childNode->prefix ? $childNode->prefix.':' : '') . 'AttributeValue';
-                if ($childNode->nodeType == XML_ELEMENT_NODE && $childNode->tagName === $tagName) {
+                if ($childNode->nodeType === XML_ELEMENT_NODE && $childNode->tagName === $tagName) {
                     $attributeValues[] = $childNode->nodeValue;
                 }
             }
-            $attributes[$attributeKeyName] = $attributeValues;
+
+            if (in_array($attributeKeyName, array_keys($attributes), true)) {
+                $attributes[$attributeKeyName] = array_merge($attributes[$attributeKeyName], $attributeValues);
+            } else {
+                $attributes[$attributeKeyName] = $attributeValues;
+            }
         }
         return $attributes;
     }
@@ -859,7 +997,7 @@ class Response
 
             $signedElement = '{'.$signNode->parentNode->namespaceURI.'}'.$signNode->parentNode->localName;
 
-            if ($signedElement != $responseTag && $signedElement != $assertionTag) {
+            if ($signedElement !== $responseTag && $signedElement !== $assertionTag) {
                 throw new ValidationError(
                     "Invalid Signature Element $signedElement SAML Response rejected",
                     ValidationError::WRONG_SIGNED_ELEMENT
@@ -890,7 +1028,7 @@ class Response
                 if (!empty($sei)) {
                     $sei = substr($sei, 1);
 
-                    if ($sei != $idValue) {
+                    if ($sei !== $idValue) {
                         throw new ValidationError(
                             'Found an invalid Signed Element. SAML Response rejected',
                             ValidationError::INVALID_SIGNED_ELEMENT
@@ -978,9 +1116,9 @@ class Response
         $responseTag = '{'.Constants::NS_SAMLP.'}Response';
         $assertionTag = '{'.Constants::NS_SAML.'}Assertion';
 
-        $ocurrence = array_count_values($signedElements);
-        if ((in_array($responseTag, $signedElements) && $ocurrence[$responseTag] > 1)
-            || (in_array($assertionTag, $signedElements) && $ocurrence[$assertionTag] > 1)
+        $occurrence = array_count_values($signedElements);
+        if ((in_array($responseTag, $signedElements) && $occurrence[$responseTag] > 1)
+            || (in_array($assertionTag, $signedElements) && $occurrence[$assertionTag] > 1)
             || !in_array($responseTag, $signedElements) && !in_array($assertionTag, $signedElements)
         ) {
             return false;
@@ -1063,7 +1201,7 @@ class Response
     }
 
     /**
-     * Extracts nodes that match the query from the DOMDocument (Response Menssage)
+     * Extracts nodes that match the query from the DOMDocument (Response Message)
      *
      * @param string $query Xpath Expression
      *
@@ -1099,8 +1237,12 @@ class Response
             );
         }
 
-        $objenc = new XMLSecEnc();
-        $encData = $objenc->locateEncryptedData($dom);
+        $security = $this->_settings->getSecurityData();
+        $objenc = Utils::createDecryptionContext($security['allowRSA15KeyTransport'], $security['allowCBCEncryption']);
+
+        // The EncryptedData of the EncryptedAssertion, not the first one of the document
+        $doc = $dom instanceof DOMDocument ? $dom : $dom->ownerDocument;
+        $encData = Utils::query($doc, '/samlp:Response/saml:EncryptedAssertion/xenc:EncryptedData')->item(0);
         if (!$encData) {
             throw new ValidationError(
                 "Cannot locate encrypted assertion",
@@ -1110,35 +1252,60 @@ class Response
 
         $objenc->setNode($encData);
         $objenc->type = $encData->getAttribute("Type");
-        if (!$objKey = $objenc->locateKey()) {
+        if (!$objKey = Utils::locateDecryptionKey($objenc)) {
             throw new ValidationError(
                 "Unknown algorithm",
                 ValidationError::KEY_ALGORITHM_ERROR
             );
         }
 
-        $key = null;
-        if ($objKeyInfo = $objenc->locateKeyInfo($objKey)) {
-            if ($objKeyInfo->isEncrypted) {
-                $objencKey = $objKeyInfo->encryptedCtx;
-                $objKeyInfo->loadKey($pem, false, false);
-                $key = $objencKey->decryptKey($objKeyInfo);
-            } else {
-                // symmetric encryption key support
-                $objKeyInfo->loadKey($pem, false, false);
+        $objKeyInfo = Utils::locateDecryptionKeyInfo($objenc, $objKey);
+
+        // Failures from here depend on the decrypted bytes: report them all the same way
+        $useInternalErrors = libxml_use_internal_errors(true);
+        try {
+            $key = null;
+            if ($objKeyInfo) {
+                if ($objKeyInfo->isEncrypted) {
+                    $objencKey = $objKeyInfo->encryptedCtx;
+                    $objKeyInfo->loadKey($pem, false, false);
+                    $key = $objencKey->decryptKey($objKeyInfo);
+                } else {
+                    // symmetric encryption key support
+                    $objKeyInfo->loadKey($pem, false, false);
+                }
             }
+
+            if (empty($objKey->key)) {
+                $objKey->loadKey($key);
+            }
+
+            $decryptedXML = $objenc->decryptNode($objKey, false);
+            $decrypted = new DOMDocument();
+            $check = Utils::loadXML($decrypted, $decryptedXML);
+            if ($check === false) {
+                throw new Exception('Error: string from decrypted assertion could not be loaded into a XML document');
+            }
+        } catch (Throwable $e) {
+            throw new ValidationError(
+                XMLSecurityKey::DECRYPTION_FAILURE,
+                ValidationError::DECRYPTION_FAILED
+            );
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($useInternalErrors);
         }
 
-        if (empty($objKey->key)) {
-            $objKey->loadKey($key);
+        // check if the Subject of the decrypted assertion contains an encryptedID
+        $encryptedData = Utils::query($decrypted, '/saml:Assertion/saml:Subject/saml:EncryptedID/xenc:EncryptedData')->item(0);
+
+        if ($encryptedData) {
+            // decrypt the encryptedID
+            $this->encryptedNameId = true;
+            $nameId = $this->decryptNameId($encryptedData, $pem);
+            Utils::treeCopyReplace($encryptedData->parentNode, $nameId);
         }
 
-        $decryptedXML = $objenc->decryptNode($objKey, false);
-        $decrypted = new DOMDocument();
-        $check = Utils::loadXML($decrypted, $decryptedXML);
-        if ($check === false) {
-            throw new Exception('Error: string from decrypted assertion could not be loaded into a XML document');
-        }
         if ($encData->parentNode instanceof DOMDocument) {
             return $decrypted;
         } else {
@@ -1155,7 +1322,7 @@ class Response
             ) {
                 if (strpos($encryptedAssertion->tagName, 'saml2:') !== false) {
                     $ns = 'xmlns:saml2';
-                } else if (strpos($encryptedAssertion->tagName, 'saml:') !== false) {
+                } elseif (strpos($encryptedAssertion->tagName, 'saml:') !== false) {
                     $ns = 'xmlns:saml';
                 } else {
                     $ns = 'xmlns';
@@ -1172,6 +1339,59 @@ class Response
     }
 
     /**
+     * Decrypt EncryptedID element
+     *
+     * @param \DOMElement $encryptedData The encrypted data.
+     * @param string     $key            The private key
+     *
+     * @return \DOMElement  The decrypted element.
+     */
+    private function decryptNameId(\DOMElement $encryptedData, string $pem)
+    {
+        $security = $this->_settings->getSecurityData();
+        $allowRSA15KeyTransport = $security['allowRSA15KeyTransport'];
+        $allowCBCEncryption = $security['allowCBCEncryption'];
+
+        $objenc = Utils::createDecryptionContext($allowRSA15KeyTransport, $allowCBCEncryption);
+        // The given EncryptedData, not the first one of the document
+        $encData = $encryptedData;
+        $objenc->setNode($encData);
+        $objenc->type = $encData->getAttribute("Type");
+        if (!$objKey = Utils::locateDecryptionKey($objenc)) {
+            throw new ValidationError(
+                "Unknown algorithm",
+                ValidationError::KEY_ALGORITHM_ERROR
+            );
+        }
+
+        $inputKey = null;
+        if ($objKeyInfo = Utils::locateDecryptionKeyInfo($objenc, $objKey)) {
+            if ($objKeyInfo->isEncrypted) {
+                $objKeyInfo->loadKey($pem, false, false);
+                $inputKey = $objKeyInfo;
+            } else {
+                // symmetric encryption key support
+                $objKeyInfo->loadKey($pem, false, false);
+                $inputKey = $objKey;
+            }
+        }
+
+        if ($inputKey === null) {
+            throw new ValidationError(
+                "Could not locate <dsig:KeyInfo> for the encrypted key.",
+                ValidationError::KEYINFO_NOT_FOUND_IN_ENCRYPTED_DATA
+            );
+        }
+
+        return Utils::decryptElement(
+            $encryptedData,
+            $inputKey,
+            allowRSA15KeyTransport: $allowRSA15KeyTransport,
+            allowCBCEncryption: $allowCBCEncryption
+        );
+    }
+
+    /**
      * After execute a validation process, if fails this method returns the cause
      *
      * @return Exception|null Cause
@@ -1184,15 +1404,31 @@ class Response
     /**
      * After execute a validation process, if fails this method returns the cause
      *
+     * @param bool $escape Apply or not htmlentities to the message.
+     *
      * @return null|string Error reason
      */
-    public function getError()
+    public function getError($escape = true)
     {
         $errorMsg = null;
         if (isset($this->_error)) {
-            $errorMsg = htmlentities($this->_error->getMessage());
+            if ($escape) {
+                $errorMsg = htmlentities($this->_error->getMessage());
+            } else {
+                $errorMsg = $this->_error->getMessage();
+            }
         }
         return $errorMsg;
+    }
+
+    /**
+     * After execute a validation process, this method returns if the Response element was protected by a valid Signature.
+     *
+     * @return bool
+     */
+    public function hasValidResponseSignature()
+    {
+        return $this->_responseSignatureValidated;
     }
 
     /**

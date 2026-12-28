@@ -1,32 +1,28 @@
 <?php
 
-// Create an __autoload function
-// (can conflicts other autoloaders)
-// http://php.net/manual/en/language.oop5.autoload.php
+/**
+ * Class loader of the libraries bundled with the plugin (see thirdpartylibs.xml).
+ *
+ * Only the classes of these four namespaces are handled, and only when nothing else loaded them before.
+ */
 
-// Load composer vendor folder if any
-if (file_exists('vendor/autoload.php')) {
-    require 'vendor/autoload.php';
-}
+defined('MOODLE_INTERNAL') || die();
 
+spl_autoload_register(function ($class) {
+    static $prefixes = array(
+        'OneLogin\\Saml2\\' => '/lib/Saml2/',
+        'RobRichards\\XMLSecLibs\\' => '/xmlseclibs/src/',
+        'phpseclib3\\' => '/phpseclib/src/',
+        'ParagonIE\\ConstantTime\\' => '/constant_time_encoding/src/',
+    );
 
-// Load xmlseclibs
-if (!class_exists("\RobRichards\XMLSecLibs\XMLSecurityKey")) {
-	$xmlseclibsSrcDir = __DIR__.'/xmlseclibs/src';
-
-	include_once $xmlseclibsSrcDir.'/XMLSecEnc.php';
-	include_once $xmlseclibsSrcDir.'/XMLSecurityDSig.php';
-	include_once $xmlseclibsSrcDir.'/XMLSecurityKey.php';
-	include_once $xmlseclibsSrcDir.'/Utils/XPath.php';
-}
-
-// Load php-saml
-$libDir = __DIR__ . '/lib/Saml2/';
-
-$folderInfo = scandir($libDir);
-
-foreach ($folderInfo as $element) {
-    if (is_file($libDir.$element) && (substr($element, -4) === '.php')) {
-        include_once $libDir.$element;
+    foreach ($prefixes as $prefix => $dir) {
+        if (strncmp($class, $prefix, strlen($prefix)) === 0) {
+            $file = __DIR__.$dir.str_replace('\\', '/', substr($class, strlen($prefix))).'.php';
+            if (is_file($file)) {
+                require_once($file);
+            }
+            return;
+        }
     }
-}
+});

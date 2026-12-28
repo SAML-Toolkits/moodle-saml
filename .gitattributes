@@ -1,0 +1,2 @@
+# The tests are not part of the packages that are exported from the repository (git archive, GitHub downloads).
+/dev export-ignore

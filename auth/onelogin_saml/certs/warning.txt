@@ -1,13 +1,18 @@
 This 'certs' folder must never be published.
 
-Alternatives:
+It is better not to use it: store the sp.key and sp.crt files in the folder 'auth_onelogin_saml' of the
+Moodle data directory ($CFG->dataroot), which the web server does not publish. Files found there are used first.
 
-1. Using the .htaccess if the AllowOveride at your Apache Server is active
+If you keep the files here, check that this URL is forbidden: <moodle>/auth/onelogin_saml/certs/warning.txt
 
-2. Add a Directoy at your Apache server:
+1. Apache: the .htaccess file of this folder denies the access if AllowOverride is active. Otherwise, add:
 
-<Directory /<path-to-moodle>/auth/onelogin_saml/certs
-    Order deny,allow
-    deny from all
-    Options -Indexes
+<Directory /<path-to-moodle>/auth/onelogin_saml/certs>
+    Require all denied
 </Directory>
+
+2. Nginx ignores .htaccess files. Add:
+
+location ^~ /auth/onelogin_saml/certs/ {
+    deny all;
+}
